@@ -2492,7 +2492,7 @@ function nasRthBlocked(sym) {
 }
 function cohortFor(reason) {
   if (/BTC-CALL-BENCH/.test(reason)) return 'BTC-CALL-BENCH'; // BTC calls benched 2026-11-10: would-fire rows on the lane's own bracket — first, the text names the lane
-  { const _px = reason.match(/\b(?:XAU|NAS100|BTC)-(?:RETRACE-PSX-SKIP|RETRACE-FAST-SKIP|RETRACE-EDGE-SKIP|RETRACE-ATR-SHRINK|PSX-FRONT|PSX-AT)\b/); if (_px) return _px[0]; } // prior-session magnet beyond a retrace stop: the skipped entry and the two fade-the-level twins (2026-11-17)
+  { const _px = reason.match(/\b(?:XAU|NAS100|BTC)-(?:RETRACE-BUY-DRIFT(?:-AG-[A-Z0-9]+(?:-[A-Z]+)?)?|RETRACE-PSX-SKIP|RETRACE-FAST-SKIP|RETRACE-EDGE-SKIP|RETRACE-ATR-SHRINK|PSX-FRONT|PSX-AT)\b/); if (_px) return _px[0]; } // prior-session magnet beyond a retrace stop: the skipped entry and the two fade-the-level twins (2026-11-17)
   { const _ma = reason.match(/\bMACD-TURN-AG-[A-Z0-9]+(?:-[A-Z]+)?\b/); if (_ma) return _ma[0]; } // MACD turn + the agent's entry call (2026-11-25)
   { const _me = reason.match(/\bMACD-TURN-EP1(?:-(?:WITH4H|AGAINST4H))?\b/); if (_me) return _me[0]; } // one row per MACD-turn episode, and its with/against-the-4-hour-move split (2026-11-17)
   { const _rr = reason.match(/\b(?:XAU|NAS100|BTC)-RETRACE-(?:REJ|TIGHT|LIMIT)\b/); if (_rr) return _rr[0]; } // lower-high / higher-low rejection lane and its blind-limit twin (2026-11-10) — first, the text names legs and gates
@@ -2725,6 +2725,21 @@ function fireCohortsOnResolve(sym, entry, outcome) {
     entry.outcomes.fireCohorts = { names, outcome };
   } catch (e) { /* tally must never affect outcome stamping */ }
 }
+
+// One pass after boot (2026-11-27): pre-TP1 losses closed by MT5 that the fire-cohort tallies never saw (see the CLOSED
+// handler). Only rows still in the 7-day history can be recovered; idempotent through outcomes.fireCohorts.
+setTimeout(() => {
+  try {
+    let n = 0; const names = {};
+    for (const h of signalHistory) {
+      if (!h || h.manual || !h.outcomes || h.outcomes.fireCohorts || h.outcomes.tp1Hit || (h.conv && h.conv.enrichBlocked)) continue;
+      if (!(h.outcomes.eaClose && isFinite(h.outcomes.eaClose.total) && h.outcomes.eaClose.total < 0)) continue;
+      fireCohortsOnResolve(h.symbol, h, 'loss');
+      if (h.outcomes.fireCohorts) { n++; for (const k of (h.outcomes.fireCohorts.names || [])) names[h.symbol + ' ' + k] = (names[h.symbol + ' ' + k] || 0) + 1; }
+    }
+    if (n) { console.log('[' + ts() + '] FIRE-COHORT BACKFILL — ' + n + ' MT5-stopped losses of the last 7 days added to the tallies: ' + Object.entries(names).map(([k, v]) => k + ' +' + v + 'L').join(', ') + ' (2026-11-27).'); try { saveSignalHistory(); } catch (e) {} }
+  } catch (e) {}
+}, 25000);
 
 // ===== GEX ENGINE — QQQ DEALER GAMMA LEVELS (DORMANT, 2026-08-12, Jean) =====
 // Fetches CBOE delayed options chain every 15min, computes net dealer gamma by strike
@@ -3335,7 +3350,7 @@ function updateBlockedOutcomes(sym, price) {
     if (!b.tp1Hit && !b.slHit) {
       const tp1Reached = b.type === 'call' ? price >= b.virtualTp1 : price <= b.virtualTp1;
       const slReached  = b.type === 'call' ? price <= b.virtualSl  : price >= b.virtualSl;
-      if (tp1Reached) { b.tp1Hit = true; b.tp1HitTs = now; if (b.firstLegOnly) { b.outcome = 'win'; b.closed = true; b.closedTs = now; try { bumpCohortTally(sym, b.blockReason || '', 'win'); if (b.turnEp) { bumpCohortTally(sym, 'MACD-TURN-EP1', 'win'); if (b.turn4h) bumpCohortTally(sym, 'MACD-TURN-EP1-' + b.turn4h, 'win'); } macdTurnAgentTally(sym, b, 'win'); } catch (eFL) {} continue; } } // firstLegOnly (2026-11-09): ladder twins grade the FIRST leg only — TP1 first = win, no BE-trail phase
+      if (tp1Reached) { b.tp1Hit = true; b.tp1HitTs = now; if (b.firstLegOnly) { b.outcome = 'win'; b.closed = true; b.closedTs = now; try { bumpCohortTally(sym, b.blockReason || '', 'win'); if (b.turnEp) { bumpCohortTally(sym, 'MACD-TURN-EP1', 'win'); if (b.turn4h) bumpCohortTally(sym, 'MACD-TURN-EP1-' + b.turn4h, 'win'); } macdTurnAgentTally(sym, b, 'win'); driftAgentTally(sym, b, 'win'); } catch (eFL) {} continue; } } // firstLegOnly (2026-11-09): ladder twins grade the FIRST leg only — TP1 first = win, no BE-trail phase
       else if (slReached) { b.slHit = true; b.slHitTs = now; }
     } else if (b.tp1Hit && !b.slHit) {
       // After TP1: SL trails to entry (matches real signal BE-trail behavior). If price
@@ -3366,6 +3381,7 @@ function updateBlockedOutcomes(sym, price) {
       if (b.ccSplit) bumpCohortTally(b.symbol || sym, (b.symbol || sym) + '-CRASH-CALL-' + b.ccSplit, b.outcome); // rebound-call split (2026-11-18)
       if (b.turnEp) { bumpCohortTally(b.symbol || sym, 'MACD-TURN-EP1', b.outcome); if (b.turn4h) bumpCohortTally(b.symbol || sym, 'MACD-TURN-EP1-' + b.turn4h, b.outcome); } // episode-level MACD-turn tally + 4-hour split (2026-11-17)
       macdTurnAgentTally(b.symbol || sym, b, b.outcome); // MACD turn + agent verdict (2026-11-25)
+      driftAgentTally(b.symbol || sym, b, b.outcome); // held drifting-tape buy + agent verdict (2026-12-01)
       // TREND-REGIME TRACKER ring (2026-10-01): resolved TREND-WT / TREND-CT rows keep their
       // detector, gate and outcome for 7 days so the win rate can be read by day/detector/gate.
       try {
@@ -18389,6 +18405,86 @@ function retraceAtrShrinkStamp(sym, s, R, dir, price, sl, tp1, g, atr) {
     return true;
   } catch (e) { return false; }
 }
+// ===== RETRACE BUYS IN A DRIFTING TAPE — HELD, COUNTED, AND PUT TO THE AGENT (2026-12-01) ===== Jean, 12/01: "the amount
+// of buy winners is much less than the amount of sell" — MT5, 11/24→11/30: buys 8W/8L −$7,967, sells 21W/2L +$51,185,
+// in a week when gold rose 3% and NAS 7.6%. "We still should find a solution to increase our winning rate on calls."
+// A scan of the 76 retrace-limit buys since 11/10 (shadow + live, both markets) found one separator that holds in both
+// markets, in both halves of the sample, and grades smoothly — how directional the tape is (KER, 0 = back-and-forth,
+// 1 = straight line; blockFeat's two-decimal value):
+//     flat   KER < 0.05          16W/6L  (73%)        (78% under 0.04, 68% under 0.06, 56% under 0.10)
+//     drift  0.05 <= KER < 0.30  20W/28L (42%)        gold 9W/12L · NAS 11W/16L · before 11/24 14W/16L · since 6W/12L
+//     trend  KER >= 0.30          4W/1L
+// Buying the dip works when the market is going nowhere and fails when it is slowly drifting. Nothing rescued the buys
+// inside the drift band (with / against the structure trend, day up or down — all ~40%; within 2 ATR of the session low
+// 5W/14L). Sells lean the same way (20W/3L flat, 38W/20L otherwise) but stay above the bar, so only buys change. MT5's
+// own retrace buys of the last week: flat-or-trend 3W/1L +$2,643, drifting 4W/5L −$4,555.
+// Rule (XAU and NAS, retrace-limit BUYS only): in the drift band the entry is not fired and is not counted in the lane's
+// own RETRACE-LIMIT record (which measures what is traded); a twin row <SYM>-RETRACE-BUY-DRIFT is graded on the same
+// bracket (first leg) and the hold lifts itself when that cohort shows
+// >= 60% over >= 25 (the count starts fresh — the 20W/28L above was found by searching the history, so it is not seeded).
+// Jean: "shadow the drift ones by adding the AI agent decision — maybe it can save the 20W and remove the 28L": every
+// held buy is put to each entry model as the plain entry question (FILL / WAIT / SKIP on its real bracket, no hint that
+// it is held); the answer is written on the twin row (driftAgent) and tallied when it resolves as
+// <SYM>-RETRACE-BUY-DRIFT-AG-<MODEL>-FILL / -WAIT / -SKIP and -AG-BOTH-FILL / -SPLIT / -NONE-FILL. Bar for trading the
+// agent's picks: FILL >= 70% over >= 25. These calls stay out of the agent's scoreboard, lessons and veto.
+// RETRACE_BUY_DRIFT=0 turns the hold off (twins and verdicts keep counting); RETRACE_BUY_DRIFT_LO / _HI move the band;
+// RETRACE_DRIFT_AGENT=0 stops the agent calls.
+function driftAgentTally(sym, b, outcome) {
+  try {
+    if (!b || !b.driftAgent || !(outcome === 'win' || outcome === 'loss')) return;
+    const pre = String(b.detector || (sym + '-RETRACE-BUY-DRIFT')) + '-AG-';
+    b.driftAgentTallied = b.driftAgentTallied || {};
+    const ks = Object.keys(b.driftAgent);
+    for (const k of ks) { if (b.driftAgentTallied[k]) continue; b.driftAgentTallied[k] = true; bumpCohortTally(sym, pre + k + '-' + String(b.driftAgent[k]).toUpperCase(), outcome); }
+    if (!b.driftAgentTallied._ALL && ks.length >= 2 && ks.length >= entryAgentModels().length) {
+      b.driftAgentTallied._ALL = true;
+      const allFill = ks.every(k => b.driftAgent[k] === 'fill'), anyFill = ks.some(k => b.driftAgent[k] === 'fill');
+      bumpCohortTally(sym, pre + (allFill ? 'BOTH-FILL' : anyFill ? 'SPLIT' : 'NONE-FILL'), outcome);
+    }
+  } catch (e) { /* tally must never affect outcome stamping */ }
+}
+function retraceDriftAgentAsk(sym, s, row, price, sl, tp1) {
+  try {
+    if (!entryAgentEnabled() || process.env.RETRACE_DRIFT_AGENT === '0' || !row) return;
+    const fake = { ep: price, slPrice: sl, tp1Price: tp1, tp2Price: tp1, tp3Price: tp1 };
+    const ctx = { price, atr: s._atr || 0, dir: 'call', detector: 'RETRACE-LIM', trade: fake, rule: null, rsi: s._rsi, macdL: s._macdL, roc3: s._roc3, roc6: s._roc6 };
+    row.driftAgent = row.driftAgent || {};
+    entryAgentModels().forEach(async (model) => {
+      try {
+        const short = entryAgentShort(model);
+        const snap = entryAgentSnapshot(sym, s, Object.assign({}, ctx, { _model: model }));
+        entryAgent.stats.calls++;
+        const r = await entryAgentCall(model, 'Decide the entry for this signal. Snapshot (JSON):\n' + JSON.stringify(snap), parseInt(process.env.ENTRY_AGENT_TIMEOUT_MS, 10) || 20000);
+        entryAgent.stats.msSum += r.ms || 0; entryAgent.stats.inTok += (r.usage && r.usage.input_tokens) || 0; entryAgent.stats.outTok += (r.usage && r.usage.output_tokens) || 0; entryAgent.dirty = true;
+        if (!r.ok) { entryAgent.stats.errors++; entryAgent.stats.lastErr = r.err; entryAgent.stats.lastErrTs = Date.now(); return; }
+        const p = entryAgentParse(r.text, snap);
+        if (p.err || !/^(fill|wait|skip)$/.test(String(p.action))) { entryAgent.stats.errors++; entryAgent.stats.lastErr = p.err || 'no action'; entryAgent.stats.lastErrTs = Date.now(); return; }
+        row.driftAgent[short] = p.action;
+        log(sym, '🤖 DRIFT BUY + AGENT ' + short + ' → ' + String(p.action).toUpperCase() + ' on the held retrace buy @ $' + (+price).toFixed(2) + (p.confidence != null ? ' (conf ' + p.confidence + ')' : '') + ' — "' + String(p.reason || '').slice(0, 120) + '" [shadow, tallied when the twin row resolves]');
+        if (row.closed) driftAgentTally(sym, row, row.outcome);
+      } catch (eOne) {}
+    });
+  } catch (e) {}
+}
+function retraceBuyDriftStamp(sym, s, dir, price, sl, tp1, g, atr) {
+  try {
+    if (dir !== 'call' || (sym !== 'XAU' && sym !== 'NAS100')) return false;
+    const f = blockFeat(sym, s, dir, price); const ker = f ? f.ker : null;
+    const lo = parseFloat(process.env.RETRACE_BUY_DRIFT_LO) || 0.05, hi = parseFloat(process.env.RETRACE_BUY_DRIFT_HI) || 0.30;
+    if (!(typeof ker === 'number' && ker >= lo && ker < hi)) return false;               // flat, trending or unknown → the buy is taken as before
+    const coh = sym + '-RETRACE-BUY-DRIFT';
+    let on = process.env.RETRACE_BUY_DRIFT !== '0';
+    const t = (cohortTally[sym] && cohortTally[sym][coh]) || {}; const w = t.win || 0, l = t.loss || 0;
+    if (on && (w + l) >= 25 && w / (w + l) >= 0.6) on = false;                           // the held buys have been winning — hold lifted
+    const now = Date.now();
+    const m = '🧊 ' + coh + ' CALL @ $' + price.toFixed(2) + ' — retrace-limit buy ' + (on ? 'NOT taken live' : 'taken (measurement only)') + ': the tape is drifting (KER ' + ker.toFixed(2) + ', band ' + lo + '–' + hi + '); buys there were 20W/28L on 11/10→12/01 against 20W/7L when flat or trending. Leg $' + g.o.toFixed(2) + ' → $' + g.x.toFixed(2) + ' (' + (g.leg / atr).toFixed(1) + ' ATR) · same bracket: SL $' + sl.toFixed(2) + ' · TP1 $' + tp1.toFixed(2) + ' · first leg · lifted at 60% over 25 (so far ' + w + 'W/' + l + 'L) (2026-12-01).';
+    const row = { ts: now, time: ts(), symbol: sym, detector: coh, type: dir, price: +price.toFixed(2), virtualTp1: +tp1.toFixed(2), virtualSl: +sl.toFixed(2), maxMin: 240, firstLegOnly: true, driftHeld: on || undefined, blockReason: m, feat: f, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null };
+    s.blockedOutcomes = s.blockedOutcomes || []; s.blockedOutcomes.push(row);
+    log(sym, m);
+    try { retraceDriftAgentAsk(sym, s, row, price, sl, tp1); } catch (eA) {}
+    return on;
+  } catch (e) { return false; }
+}
 function retraceLiveFire(sym, s, dir, price, sl, tp1, tp2, tp3, note, kind) {
   try {
     const K = kind === 'LIMIT' ? 'LIMIT' : 'REJ', _sc = K === 'LIMIT' ? 'RETRACE-LIM' : 'RETRACE-REJ';
@@ -18493,6 +18589,7 @@ function retraceRejTick(sym, s, price) {
       const sl = P ? g.o + 0.25 * atr : g.o - 0.25 * atr, risk = Math.abs(sl - price);
       if (risk > 2.05 * tpMin) continue;
       if (g.edge && retraceEdgeGuardOn(sym)) { const _em = '✂️ ' + sym + '-RETRACE-EDGE-SKIP ' + dir.toUpperCase() + ' @ $' + price.toFixed(2) + ' — retrace limit $' + lim.toFixed(2) + ' NOT traded: the leg $' + g.o.toFixed(2) + ' → $' + g.x.toFixed(2) + ' starts at the edge of the ' + Math.round(_rLbMin) + '-min lookback, not at a swing inside it (the real swing has scrolled out) · same bracket: SL $' + sl.toFixed(2) + ' · TP1 $' + tpMin.toFixed(2) + ' · graded, lifted at 60% over 25 (2026-11-24).'; s.blockedOutcomes = s.blockedOutcomes || []; s.blockedOutcomes.push(row(sym + '-RETRACE-EDGE-SKIP', dir, price, P ? price - tpMin : price + tpMin, sl, _em)); log(sym, _em); continue; }
+      if (retraceBuyDriftStamp(sym, s, dir, price, sl, P ? price - tpMin : price + tpMin, g, atr)) continue; // buy in a drifting tape: held, graded as its own twin, put to the agent — and, like an edge leg, NOT counted in the lane's own record, which measures what is traded (2026-12-01)
       const m = '↩️ ' + sym + '-RETRACE-LIMIT ' + dir.toUpperCase() + ' @ $' + price.toFixed(2) + ' — blind limit at the 70.5% retrace $' + lim.toFixed(2) + ' of the ' + (g.leg / atr).toFixed(1) + '-ATR leg $' + g.o.toFixed(2) + ' → $' + g.x.toFixed(2) + ' · SL $' + sl.toFixed(2) + ' (beyond the origin) · TP1 $' + tpMin.toFixed(2) + ' · measurement twin of RETRACE-REJ (2026-11-10).';
       s.blockedOutcomes = s.blockedOutcomes || []; s.blockedOutcomes.push(row(sym + '-RETRACE-LIMIT', dir, price, P ? price - tpMin : price + tpMin, sl, m)); log(sym, m);
       // live on its own record (2026-11-10): TP1 the standard first target, TP2 the leg's end, TP3 the 38.2% extension
@@ -22068,6 +22165,13 @@ app.post('/ea/event', (req, res) => {
           const _diff = +(_tot - _booked).toFixed(2);
           if (_t) _t._eaClosed = { total: _tot, price: _px, ts: Date.now() };
           if (_row) { _row.outcomes = _row.outcomes || {}; _row.outcomes.eaClose = { total: +_tot.toFixed(2), price: isFinite(_px) ? _px : null, reason: detail.split(' @ ')[0].slice(0, 40), booked: _booked, reconcile: _diff, ticket: _tkC, ts: Date.now() }; } /* eaClose.ts added 2026-10-29 (bot-only day cap) */
+          // LOSS TALLY ON AN MT5 STOP (2026-11-27): when MT5's stop report arrives before the server's own stop check — the
+          // usual order — the server trade is ended right below and updateSignalOutcome never runs its loss branch, so
+          // fireCohortsOnResolve(…,'loss') was never called: FILL-VIA-*, ENTRYQ-*, DAY-STRUCT-*, SESSREJ-WAIVED-* and
+          // XAU-MOM-RANGE-FIRED missed 7 of the 9 pre-TP1 losses of 11/20→11/27 while counting 22 of 23 wins
+          // (NAS ENTRYQ-DEEP0.75+ read 12W/0L against a real 9W/4L). A close for less than zero on a row that never
+          // reached TP1 is a loss; the guard inside fireCohortsOnResolve keeps it to once per row.
+          try { if (_row && _row.outcomes && !_row.outcomes.tp1Hit && _tot < 0) fireCohortsOnResolve(sym, _row, 'loss'); } catch (eFC) {}
           const _prior = !_t && !!(_s.trade && _s.trade.active); // a NEW trade is live — this close is an earlier position's
           if (Math.abs(_diff) >= 1) { bookPnl(sym, _diff, _prior ? 'ea-reconcile-prior' : 'ea-reconcile'); if (_prior && _row) _row.booked = +((_row.booked || 0) + _diff).toFixed(2); }
           log(sym, '🧾 EA CLOSE reconciled — account result $' + _tot.toFixed(2) + ' vs server-booked $' + _booked.toFixed(2) + ' → ' + (_diff >= 0 ? '+' : '') + '$' + _diff.toFixed(2) + ' correction booked.');
@@ -22437,7 +22541,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.15-20261126-gold-mom-range-count-first',
+    build: '8.17-20261201-retrace-buy-drift-hold-agent',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
