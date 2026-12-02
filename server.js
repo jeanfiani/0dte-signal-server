@@ -2493,6 +2493,7 @@ function nasRthBlocked(sym) {
 function cohortFor(reason) {
   if (/BTC-CALL-BENCH/.test(reason)) return 'BTC-CALL-BENCH'; // BTC calls benched 2026-11-10: would-fire rows on the lane's own bracket — first, the text names the lane
   { const _px = reason.match(/\b(?:XAU|NAS100|BTC)-(?:RETRACE-BUY-DRIFT(?:-AG-[A-Z0-9]+(?:-[A-Z]+)?)?|RETRACE-PSX-SKIP|RETRACE-FAST-SKIP|RETRACE-EDGE-SKIP|RETRACE-ATR-SHRINK|PSX-FRONT|PSX-AT)\b/); if (_px) return _px[0]; } // prior-session magnet beyond a retrace stop: the skipped entry and the two fade-the-level twins (2026-11-17)
+  if (/\bMACD-TURN-AI-LIVE\b/.test(reason)) return 'MACD-TURN-AI-LIVE'; // live fills of the MACD turn + Opus fill lane (2026-12-02)
   { const _ma = reason.match(/\bMACD-TURN-AG-[A-Z0-9]+(?:-[A-Z]+)?\b/); if (_ma) return _ma[0]; } // MACD turn + the agent's entry call (2026-11-25)
   { const _me = reason.match(/\bMACD-TURN-EP1(?:-(?:WITH4H|AGAINST4H))?\b/); if (_me) return _me[0]; } // one row per MACD-turn episode, and its with/against-the-4-hour-move split (2026-11-17)
   { const _rr = reason.match(/\b(?:XAU|NAS100|BTC)-RETRACE-(?:REJ|TIGHT|LIMIT)\b/); if (_rr) return _rr[0]; } // lower-high / higher-low rejection lane and its blind-limit twin (2026-11-10) — first, the text names legs and gates
@@ -2719,6 +2720,7 @@ function fireCohortsOnResolve(sym, entry, outcome) {
     if (qb) names.push('ENTRYQ-' + String(qb).toUpperCase()); // fill quality inside the structural swing (2026-11-09)
     if (entry.macdRelease && entry.macdRelease.recov) names.push('MACD-RECOV-LIVE'); // fired through the recovery cell (2026-11-09)
     if (entry.hystWaived) names.push(/^MACD-DEFER/.test(String(entry.hystWaived.gate || '')) ? 'HYST-WAIVED-MACD' : 'HYST-WAIVED'); // fires that exist only because hysteresis is off (2026-11-09)
+    if (/MACD-TURN-AI/.test(String(entry.score || ''))) names.push('MACD-TURN-AI-LIVE'); // MACD turn + Opus fill, live fills (2026-12-02)
     if (momRangeFiredRow(sym, entry)) { momRangeSeed(); names.push('XAU-MOM-RANGE-FIRED'); } // gold momentum fired while the day regime was RANGE — the record that decides the hold (2026-11-26)
     if (Array.isArray(entry.srWaived)) for (const w of entry.srWaived) names.push('SESSREJ-WAIVED-' + w); // waiver cohorts; net-negative over >=3 withdraws the waiver (2026-11-16)
     for (const n of names) bumpCohortTally(sym, n, outcome);
@@ -3135,7 +3137,7 @@ process.on('SIGINT', () => { _flushPersist(); process.exit(0); });
 // grading); it re-arms by itself when the lane's shadow cohort reads ≥60% W/(W+L) over ≥15 rows resolved since the
 // bench. LANE_BENCH=0 disables the automatic bench (the manual kill switches still apply).
 global._laneBench = global._laneBench || {};
-function liveLaneBenched(sym, scoreRe, cohort) {
+function liveLaneBenched(sym, scoreRe, cohort, skipFn) {
   try {
     if (process.env.LANE_BENCH === '0') return false;
     const key = sym + '|' + cohort, now = Date.now(), c = global._laneBench[key];
@@ -3143,6 +3145,7 @@ function liveLaneBenched(sym, scoreRe, cohort) {
     const fills = [];
     for (const h of signalHistory) {
       if (h.symbol !== sym || h.manual || !scoreRe.test(h.score || '') || !h.outcomes || !(h.outcomes.eaFill || h.outcomes.eaFailedThenFilled)) continue;
+      if (skipFn) { try { if (skipFn(h)) continue; } catch (eSk) {} } // fills a rule now in force would no longer take do not bench what is still traded (2026-12-02)
       const o = h.outcomes; let res = null;
       if (o.eaClose && isFinite(o.eaClose.total)) res = +o.eaClose.total;
       else if ((o.slHit || o.tp3Hit || o.scalpExit || o.endedByEa) && isFinite(h.booked)) res = +h.booked;
@@ -18466,6 +18469,24 @@ function retraceDriftAgentAsk(sym, s, row, price, sl, tp1) {
     });
   } catch (e) {}
 }
+// ===== THE RETRACE BENCH MEASURES WHAT IS STILL TRADED (2026-12-02, Jean: "put back gold sell") ===== Gold's retrace lane
+// was benched on 11/30 18:32 by the six-fill dollar rule (−$2,375). The damage was three losing buys that day — KER 0.08,
+// 0.12, 0.13, all in the drift band the 8.17 hold now keeps out — and the bench took the lane's sells with it (gold sells
+// 11W/1L the week before). While the drift hold is in force for a market, drifting buys are left out of that lane's
+// six-fill count: gold's last six remaining fills net +$5,704, so the lane re-arms. If the hold is switched off or lifts
+// itself, those buys are traded again and count again.
+function retraceBuyDriftOn(sym) {
+  try {
+    if ((sym !== 'XAU' && sym !== 'NAS100') || process.env.RETRACE_BUY_DRIFT === '0') return false;
+    const t = (cohortTally[sym] && cohortTally[sym][sym + '-RETRACE-BUY-DRIFT']) || {}; const w = t.win || 0, l = t.loss || 0;
+    return !((w + l) >= 25 && w / (w + l) >= 0.6);
+  } catch (e) { return false; }
+}
+function retraceBenchSkip(sym) {
+  if (!retraceBuyDriftOn(sym)) return null;
+  const lo = parseFloat(process.env.RETRACE_BUY_DRIFT_LO) || 0.05, hi = parseFloat(process.env.RETRACE_BUY_DRIFT_HI) || 0.30;
+  return (h) => h.type === 'call' && !!h.feat && typeof h.feat.ker === 'number' && h.feat.ker >= lo && h.feat.ker < hi;
+}
 function retraceBuyDriftStamp(sym, s, dir, price, sl, tp1, g, atr) {
   try {
     if (dir !== 'call' || (sym !== 'XAU' && sym !== 'NAS100')) return false;
@@ -18473,9 +18494,8 @@ function retraceBuyDriftStamp(sym, s, dir, price, sl, tp1, g, atr) {
     const lo = parseFloat(process.env.RETRACE_BUY_DRIFT_LO) || 0.05, hi = parseFloat(process.env.RETRACE_BUY_DRIFT_HI) || 0.30;
     if (!(typeof ker === 'number' && ker >= lo && ker < hi)) return false;               // flat, trending or unknown → the buy is taken as before
     const coh = sym + '-RETRACE-BUY-DRIFT';
-    let on = process.env.RETRACE_BUY_DRIFT !== '0';
+    const on = retraceBuyDriftOn(sym);                                                   // off by env, or lifted once the held buys show 60% over 25
     const t = (cohortTally[sym] && cohortTally[sym][coh]) || {}; const w = t.win || 0, l = t.loss || 0;
-    if (on && (w + l) >= 25 && w / (w + l) >= 0.6) on = false;                           // the held buys have been winning — hold lifted
     const now = Date.now();
     const m = '🧊 ' + coh + ' CALL @ $' + price.toFixed(2) + ' — retrace-limit buy ' + (on ? 'NOT taken live' : 'taken (measurement only)') + ': the tape is drifting (KER ' + ker.toFixed(2) + ', band ' + lo + '–' + hi + '); buys there were 20W/28L on 11/10→12/01 against 20W/7L when flat or trending. Leg $' + g.o.toFixed(2) + ' → $' + g.x.toFixed(2) + ' (' + (g.leg / atr).toFixed(1) + ' ATR) · same bracket: SL $' + sl.toFixed(2) + ' · TP1 $' + tp1.toFixed(2) + ' · first leg · lifted at 60% over 25 (so far ' + w + 'W/' + l + 'L) (2026-12-01).';
     const row = { ts: now, time: ts(), symbol: sym, detector: coh, type: dir, price: +price.toFixed(2), virtualTp1: +tp1.toFixed(2), virtualSl: +sl.toFixed(2), maxMin: 240, firstLegOnly: true, driftHeld: on || undefined, blockReason: m, feat: f, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null };
@@ -18494,7 +18514,7 @@ function retraceLiveFire(sym, s, dir, price, sl, tp1, tp2, tp3, note, kind) {
     if (s.newsBlackout && s.newsBlackout.active) return false;
     if (sym === 'BTC' ? btcWeekendClosed() : (typeof cfdMarketOpenET === 'function' && !cfdMarketOpenET(Date.now()))) return false;
     if (sym === 'BTC' && dir === 'call' && btcCallBenchRefuse(s, 'RETRACE', price, sl, tp1)) return false; // BTC calls stay benched
-    if (liveLaneBenched(sym, K === 'LIMIT' ? /RETRACE-LIM/ : /RETRACE-REJ/, sym + '-RETRACE-' + K)) return false;
+    if (liveLaneBenched(sym, K === 'LIMIT' ? /RETRACE-LIM/ : /RETRACE-REJ/, sym + '-RETRACE-' + K, K === 'LIMIT' ? retraceBenchSkip(sym) : null)) return false;
     const isL = dir === 'call';
     if (isL ? (sl >= price || tp1 <= price) : (sl <= price || tp1 >= price)) return false;
     if (s._oteHold && s._oteHold.swing) cancelSwingHold(sym, s, 'pre-empted by a ' + _sc + ' ' + dir.toUpperCase() + ' fire', 'swing-superseded');
@@ -21454,6 +21474,61 @@ function entryAgentParse(text, snap) {
 //   MACD-TURN-AG-<MODEL>-FILL / -WAIT / -SKIP   and   MACD-TURN-AG-BOTH-FILL / -SPLIT / -NONE-FILL.
 // The test of Jean's idea: "turn + agent says FILL" at >= 70% over >= 25 moves. Nothing trades from this, and these calls
 // are kept out of the agent's own scoreboard, veto count and lessons. MACD_TURN_AGENT=0 stops the calls.
+// ===== MACD TURN + OPUS FILL — LIVE ON THE DEMO (2026-12-02, Jean: "I am tempted to MACD turn + Opus fill live as we are
+// still on a demo account, let's do it") ===== The shadow test since 11/24: when the MACD line turns toward a candidate
+// and Opus answers FILL on the entry question, the first leg on the live ladder went 17W/2L (gold 12W/2L, NAS 5W/0L);
+// turns nobody said fill on ran ~58%, the turn alone 63–64%. The pre-registered bar was 70% over 25 — this goes live at
+// 19, on Jean's decision, because the account is a demo. What fires: on XAU and NAS, the moment Opus's FILL arrives on a
+// per-move MACD turn, a market entry on the ladder the test measured (gold $5.24 target / $10 stop; NAS $50 / max(1.5×ATR,
+// $50)), re-anchored at the live price. Score ⬆/⬇MACD-TURN-AI. Not fired when: a trade is open or an entry hold is armed
+// (so a turn the gates let through is traded once, by its own lane), the answer is older than 30 s, price has moved more
+// than 0.3×ATR from the turn, news blackout, market closed, server warming up, or the lane's last six fills are net
+// negative (same enforced bench as every live lane; it re-arms when MACD-TURN-AG-OPUS-FILL shows 60% over 15 since).
+// Haiku's answer, and Opus's WAIT / SKIP, never fire. Live fills are tallied as MACD-TURN-AI-LIVE; the shadow test keeps
+// counting every turn as before. MACD_TURN_AI_LIVE=0 (or XAU_ / NAS_MACD_TURN_AI_LIVE=0) puts it back in shadow.
+function macdTurnAiLiveOn(sym) {
+  if (sym !== 'XAU' && sym !== 'NAS100') return false;
+  if (process.env.MACD_TURN_AI_LIVE === '0') return false;
+  return process.env[(sym === 'NAS100' ? 'NAS' : sym) + '_MACD_TURN_AI_LIVE'] !== '0';
+}
+function macdTurnAiLiveFire(sym, s, row, dir) {
+  try {
+    if (!macdTurnAiLiveOn(sym) || !row || row.turnAiFired || (dir !== 'call' && dir !== 'put')) return false;
+    const skip = (why) => { row.turnAiSkip = why; log(sym, '🤖 MACD-TURN-AI ' + dir.toUpperCase() + ' NOT fired — ' + why + ' (turn @ $' + (+row.price).toFixed(2) + ', Opus said FILL).'); return false; };
+    const now = Date.now(), atr = s._atr || 0;
+    const price = (Array.isArray(s.prices) && s.prices.length) ? +s.prices[s.prices.length - 1] : +s.lastPrice || 0;
+    if (!(price > 0) || !(atr > 0)) return skip('no live price or ATR');
+    const maxSec = parseInt(process.env.MACD_TURN_AI_MAX_SEC, 10) || 30;
+    if (now - row.ts > maxSec * 1000) return skip('the answer came ' + Math.round((now - row.ts) / 1000) + 's after the turn (limit ' + maxSec + 's)');
+    if (row.closed) return skip('the turn already resolved');
+    const drift = Math.abs(price - (+row.price)), maxD = (parseFloat(process.env.MACD_TURN_AI_MAX_DRIFT_ATR) || 0.3) * atr;
+    if (drift > maxD) return skip('price moved $' + drift.toFixed(2) + ' from the turn (limit $' + maxD.toFixed(2) + ' = 0.3×ATR)');
+    if (s.trade && s.trade.active) return skip('a trade is already open');
+    if ((s._oteHold && !s._oteHold.swing) || s._invHold || s._macdHold) return skip('an entry hold is armed');
+    if (!bootWarm(sym, s).ok) return skip('server still warming up');
+    if (s.newsBlackout && s.newsBlackout.active) return skip('news blackout');
+    if (typeof cfdMarketOpenET === 'function' && !cfdMarketOpenET(now)) return skip('market closed');
+    if (liveLaneBenched(sym, /MACD-TURN-AI/, 'MACD-TURN-AG-OPUS-FILL')) return skip('lane benched — last six fills net negative');
+    const isL = dir === 'call';
+    const tpD = Math.abs((+row.virtualTp1) - (+row.price)), slD = Math.abs((+row.price) - (+row.virtualSl)); // the ladder the test measured
+    if (!(tpD > 0 && slD > 0)) return skip('no ladder on the turn row');
+    const sl = isL ? price - slD : price + slD, tp1 = isL ? price + tpD : price - tpD, tp2 = isL ? price + 1.6 * tpD : price - 1.6 * tpD, tp3 = isL ? price + 2.4 * tpD : price - 2.4 * tpD;
+    if (s._oteHold && s._oteHold.swing) cancelSwingHold(sym, s, 'pre-empted by a MACD-TURN-AI ' + dir.toUpperCase() + ' fire', 'swing-superseded');
+    s.dailySignalCount++;
+    const _sig = { type: dir, time: ts(), price: price.toFixed(2), score: (isL ? '⬆' : '⬇') + 'MACD-TURN-AI', rsi: isFinite(s._rsi) ? (+s._rsi).toFixed(1) : '', macd: (typeof s._macdL === 'number') ? s._macdL.toFixed(3) : '', roc: '', num: s.dailySignalCount, sl: sl.toFixed(2), tp1: tp1.toFixed(2), tp2: tp2.toFixed(2), tp3: tp3.toFixed(2), regime: (s._dayRegime && s._dayRegime.label) || null, oteHold: { fill: +price.toFixed(2), sigPrice: +(+row.price).toFixed(2), improve: 0, waitedSec: Math.round((now - row.ts) / 1000), via: 'MACD turn + Opus fill (market)' } };
+    s.signals = s.signals || []; s.signals.push(_sig); logSignal(sym, _sig);
+    s.trade = buildCfdTrade(dir, price, atr, sym);
+    s.trade._oteVetted = true; s.trade._sessLive = true; s.trade._turnAiLive = true; // _sessLive: keeps its own geometry (no TP1 cap, no RR-floor re-check, no swing auction)
+    delete s.trade.oteLimit; delete s.trade.oteExpiry;
+    s.trade.slPrice = +sl.toFixed(2); s.trade.tp1Price = +tp1.toFixed(2); s.trade.tp2Price = +tp2.toFixed(2); s.trade.tp3Price = +tp3.toFixed(2);
+    try { const h = s.lastHistEntry; if (h && h.symbol === sym && h.type === dir) { h.sl = s.trade.slPrice; h.tp1 = s.trade.tp1Price; h.tp2 = s.trade.tp2Price; h.tp3 = s.trade.tp3Price; h.turnAi = { turnTs: row.ts, turnPrice: row.price, gate: row.turnGate || null, via: row.turnVia || null, waitedSec: Math.round((now - row.ts) / 1000) }; } } catch (eH) {}
+    s.lastSignalDir = dir; s.lastSignalTs = now; s.lastNTs = now; s.lastAT = dir; if (isL) s.nC = (s.nC || 0) + 1; else s.nP = (s.nP || 0) + 1;
+    row.turnAiFired = now;
+    log(sym, '🤖 ' + sym + ' MACD-TURN-AI ' + dir.toUpperCase() + ' LIVE FIRE @ $' + price.toFixed(2) + ' — MACD turn @ $' + (+row.price).toFixed(2) + (row.turnGate ? ' (the gates had refused it: ' + row.turnGate + ')' : '') + ', Opus said FILL ' + Math.round((now - row.ts) / 1000) + 's later · SL $' + sl.toFixed(2) + ' · TP1 $' + tp1.toFixed(2) + ' · TP2 $' + tp2.toFixed(2) + ' · TP3 $' + tp3.toFixed(2) + ' (demo, 2026-12-02).');
+    try { sendPush('🤖 ' + sym + ' MACD-TURN-AI ' + dir.toUpperCase() + ' #' + s.dailySignalCount, '$' + price.toFixed(2) + ' · SL $' + sl.toFixed(2) + ' · TP1 $' + tp1.toFixed(2) + ' · MACD turn + Opus fill', 'signal'); } catch (eP) {}
+    return true;
+  } catch (e) { try { log(sym, '⚠️ MACD-TURN-AI fire error: ' + String(e).slice(0, 120)); } catch (e2) {} return false; }
+}
 function macdTurnAgentTally(sym, b, outcome) {
   try {
     if (!b || !b.turnAgent || !(outcome === 'win' || outcome === 'loss')) return;
@@ -21485,6 +21560,7 @@ function macdTurnAgentAsk(sym, s, row, dir, price) {
         const p = entryAgentParse(r.text, snap);
         if (p.err || !/^(fill|wait|skip)$/.test(String(p.action))) { entryAgent.stats.errors++; entryAgent.stats.lastErr = p.err || 'no action'; entryAgent.stats.lastErrTs = Date.now(); return; }
         row.turnAgent[short] = p.action;
+        if (short === 'OPUS' && p.action === 'fill') { try { macdTurnAiLiveFire(sym, s, row, dir); } catch (eLF) {} } // live on the demo (2026-12-02)
         log(sym, '🤖 MACD-TURN + AGENT ' + short + ' → ' + String(p.action).toUpperCase() + ' on the ' + dir.toUpperCase() + ' turn @ $' + (+price).toFixed(2) + (p.confidence != null ? ' (conf ' + p.confidence + ')' : '') + ' — "' + String(p.reason || '').slice(0, 120) + '" [shadow, tallied when the turn row resolves]');
         if (row.closed) macdTurnAgentTally(sym, row, row.outcome); // the row resolved before the answer came back
       } catch (eOne) {}
@@ -22541,7 +22617,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.17-20261201-retrace-buy-drift-hold-agent',
+    build: '8.18-20261202-macd-turn-opus-live-gold-sells-back',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
