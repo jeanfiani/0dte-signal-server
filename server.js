@@ -21315,7 +21315,12 @@ const entryAgent = { decisions: [], waits: {}, lessons: [], reflectQ: [], dirty:
 try { if (fs.existsSync(ENTRY_AGENT_FILE)) { const _j = JSON.parse(fs.readFileSync(ENTRY_AGENT_FILE, 'utf8')); if (Array.isArray(_j.decisions)) entryAgent.decisions = _j.decisions.slice(-3000); if (Array.isArray(_j.lessons)) entryAgent.lessons = _j.lessons.slice(-400); if (_j.stats) entryAgent.stats = Object.assign(entryAgent.stats, _j.stats); console.log('[' + ts() + '] ENTRY AGENT: ' + entryAgent.decisions.length + ' past decisions restored'); } } catch (e) {}
 setInterval(() => { if (!entryAgent.dirty) return; entryAgent.dirty = false; try { fs.writeFileSync(ENTRY_AGENT_FILE, JSON.stringify({ decisions: entryAgent.decisions.slice(-3000), lessons: entryAgent.lessons.slice(-400), stats: entryAgent.stats })); } catch (e) {} }, 60000);
 function entryAgentEnabled() { return process.env.ENTRY_AGENT !== '0' && !!process.env.ANTHROPIC_API_KEY; }
-function entryAgentModels() { const m = process.env.ENTRY_AGENT_MODELS || (process.env.ENTRY_AGENT_MODEL ? process.env.ENTRY_AGENT_MODEL + ',claude-haiku-5-5' : 'claude-opus-5-5,claude-haiku-5-5'); return Array.from(new Set(m.split(',').map(x => x.trim()).filter(Boolean))); }
+// OPUS ONLY (2026-12-02, Jean: "can we stop haiku if we are using mainly opus?"). Nothing live reads Haiku: the MACD-turn
+// lane fires on Opus's FILL alone; Haiku's FILL on refused candidates is 14W/38L, its SKIP on live fires avoided 6 and
+// missed 6. With one model the two-model tallies (…-BOTH-FILL / -SPLIT / -NONE-FILL) stop moving and the shadow veto
+// count reads Opus's SKIP alone. Lessons are still written by ENTRY_AGENT_REFLECT_MODEL (Haiku, a different, cheap job).
+// ENTRY_AGENT_MODELS=claude-opus-5-5,claude-haiku-5-5 brings the second opinion back.
+function entryAgentModels() { const m = process.env.ENTRY_AGENT_MODELS || process.env.ENTRY_AGENT_MODEL || 'claude-opus-5-5'; return Array.from(new Set(m.split(',').map(x => x.trim()).filter(Boolean))); }
 // GATE REVIEW ON HAIKU ONLY (2026-11-18, Jean: "leave the gate review to haiku only"). Since 11/04 the two models reviewed
 // 2,768 blocked candidates and unblocked 9 of them (Opus 1 of 1,482); the upheld blocks were right 65% of the time, the
 // gates' own accuracy — and the reviews were ~90% of the desk's token usage. Entry consults on live fires (and the veto
@@ -22617,7 +22622,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.18-20261202-macd-turn-opus-live-gold-sells-back',
+    build: '8.19-20261202-agent-opus-only',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
