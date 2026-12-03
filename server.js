@@ -21509,7 +21509,13 @@ function macdTurnAiLiveFire(sym, s, row, dir) {
     const drift = Math.abs(price - (+row.price)), maxD = (parseFloat(process.env.MACD_TURN_AI_MAX_DRIFT_ATR) || 0.3) * atr;
     if (drift > maxD) return skip('price moved $' + drift.toFixed(2) + ' from the turn (limit $' + maxD.toFixed(2) + ' = 0.3×ATR)');
     if (s.trade && s.trade.active) return skip('a trade is already open');
-    if ((s._oteHold && !s._oteHold.swing) || s._invHold || s._macdHold) return skip('an entry hold is armed');
+    // Only a REAL pending entry stands the lane down: an auction hold (a signal the gates passed, waiting for its pullback
+    // limit) or a reversal hold. A parked MACD candidate (s._macdHold) is not an entry — it is a refused signal waiting up to
+    // 5 min for the line to turn, it cannot release while a trade is open, and one is armed most of the time around a turn
+    // (the turn toward calls is what makes the next put candidate defer). 12/02 12:46: Opus said FILL on a gold call turn,
+    // the lane stood down on "an entry hold is armed" and the turn went on to its target. Fixed 2026-12-03.
+    if (s._oteHold && !s._oteHold.swing) return skip('a pullback entry is already pending (auction hold, ' + String(s._oteHold.dir || '?') + ')');
+    if (s._invHold) return skip('a reversal entry is already pending');
     if (!bootWarm(sym, s).ok) return skip('server still warming up');
     if (s.newsBlackout && s.newsBlackout.active) return skip('news blackout');
     if (typeof cfdMarketOpenET === 'function' && !cfdMarketOpenET(now)) return skip('market closed');
@@ -22622,7 +22628,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.19-20261202-agent-opus-only',
+    build: '8.21-20261203-ea-feed-no-stale-reentry',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
@@ -22899,6 +22905,28 @@ setInterval(() => {
   } catch (e) {}
 }, 30000).unref();
 
+// ===== THE EA NEVER SEES AN OLDER ROW AS "THE LATEST" (2026-12-03) ===== The EA acts on the LAST row of this list whenever
+// its key differs from the last one it processed. 12/03 09:30:25 ET: a new gold RIDE call candidate was being vetted; the
+// hide-during-vet rule hid every same-direction row without a fill stamp — including the 07:23 FAST+LIQ call that had
+// been traded and closed two hours earlier (market fires carry their fill stamp on the history row, not on this one).
+// For five seconds the newest visible row was the 05:27 hand put; the EA recorded it; the FAST+LIQ row came back, looked
+// new, and the EA bought 5 lots at $3,751.33 with no server trade behind it — no TP1 half, no breakeven, no trail, nothing
+// on the app. (Jean managed it by hand: +$6,160.) Two fixes: the vet rule now hides only the candidate's own row, and
+// this guard keeps a high-water mark of the newest row ever served to the EA per market — if the newest visible row is
+// older than that, the EA is served NO rows until a newer one exists. Dashboards (no ea=1) are not affected.
+function eaFeedGuard(sym, s, req, list) {
+  try {
+    if (!(req && req.query && req.query.ea === '1') || !Array.isArray(list)) return list;
+    const last = list.length ? list[list.length - 1] : null;
+    if (!last || !(last.ts > 0)) return list;
+    if (last.ts < (s._eaHiTs || 0)) {
+      if (Date.now() - (s._eaRegLogTs || 0) > 60000) { s._eaRegLogTs = Date.now(); log(sym, '🧯 EA FEED GUARD — the newest visible row (' + String(last.type || '').toUpperCase() + ' ' + String(last.score || '').replace(/[⬆⬇]/g, '') + ' ' + (last.time || '') + ') is OLDER than one already served; serving no rows so a stale signal cannot be re-traded (2026-12-03).'); }
+      return [];
+    }
+    s._eaHiTs = last.ts;
+    return list;
+  } catch (e) { return list; }
+}
 app.get('/prices', (req, res) => {
   try {
     if (req.query && req.query.ea === '1') {
@@ -23015,7 +23043,7 @@ app.get('/prices', (req, res) => {
       // signals[] it would trade rejected setups. Filter to FIRED-ONLY here so a blocked
       // signal can never reach the executor, regardless of EA logic. The `trade` object below
       // is already fired-only (set by buildCfdTrade); analytics keep full history via /signals.
-      signals: s.signals.filter(sg => !(sg && ((sg.type !== 'call' && sg.type !== 'put') /* EXIT ROWS NEVER REACH THE EA (2026-10-27): the 10/26 13:47 TRv2 '🔄EXIT' row (type exit-call) was opened by the EA as a 4-lot SELL (−$1,142) and later flattened Jean's hand call */ || sg._restored === true || (sg.conv && (sg.conv.enrichBlocked === true || sg.conv.label === 'BLOCKED')) || sg.pendingEntry === true || ((sym === 'XAU' || sym === 'NAS100') && sg.ts && !sg.entryActual && !sg.oteHold && (Date.now() - sg.ts < 12000 || (s.trade && s.trade.active && s.trade._oteVetted === false && s.trade.type === sg.type)))))).slice(-20), // _restored guard 2026-09-10: reboot-resurrected rows are never served to the EA (the 6.47-deploy "call with no signal" — key flipped back to the pre-fill price and the EA re-entered a 75min-old row) // STATE-based hide added 2026-09-10 (the 02:29 vet-stall leak, −$738): a row stays hidden for as long as its trade sits unvetted — the 12s clock assumed the vet runs next tick, but ATR warm-up after a deploy starved it for 3min and the EA took the naked row @4418.82. Rows un-hide the moment the vet resolves (oteHold stamped on fills AND instant releases since 6.46). // pendingEntry filter 2026-08-25 + 5s XAU youth filter 2026-09-08: the OTE vet marks pendingEntry on the NEXT TICK after fire — an EA poll landing in that ≤1s gap saw the naked row and market-entered DURING the auction (Jean's 02:03 case, EA in @4414 while the server auctioned to 4411.83). Rows younger than 5s stay hidden until the vet has claimed or released them; the EA's own entry delay (15-25s) makes this free.
+      signals: eaFeedGuard(sym, s, req, s.signals.filter(sg => !(sg && ((sg.type !== 'call' && sg.type !== 'put') /* EXIT ROWS NEVER REACH THE EA (2026-10-27): the 10/26 13:47 TRv2 '🔄EXIT' row (type exit-call) was opened by the EA as a 4-lot SELL (−$1,142) and later flattened Jean's hand call */ || sg._restored === true || (sg.conv && (sg.conv.enrichBlocked === true || sg.conv.label === 'BLOCKED')) || sg.pendingEntry === true || ((sym === 'XAU' || sym === 'NAS100') && sg.ts && !sg.entryActual && !sg.oteHold && (Date.now() - sg.ts < 12000 || (s.trade && s.trade.active && s.trade._oteVetted === false && s.trade.type === sg.type && sg.ts >= (s.trade.ts || 0) - 5000 /* only the candidate being vetted — never an older, already-traded row (2026-12-03) */)))))).slice(-20)), // _restored guard 2026-09-10: reboot-resurrected rows are never served to the EA (the 6.47-deploy "call with no signal" — key flipped back to the pre-fill price and the EA re-entered a 75min-old row) // STATE-based hide added 2026-09-10 (the 02:29 vet-stall leak, −$738): a row stays hidden for as long as its trade sits unvetted — the 12s clock assumed the vet runs next tick, but ATR warm-up after a deploy starved it for 3min and the EA took the naked row @4418.82. Rows un-hide the moment the vet resolves (oteHold stamped on fills AND instant releases since 6.46). // pendingEntry filter 2026-08-25 + 5s XAU youth filter 2026-09-08: the OTE vet marks pendingEntry on the NEXT TICK after fire — an EA poll landing in that ≤1s gap saw the naked row and market-entered DURING the auction (Jean's 02:03 case, EA in @4414 while the server auctioned to 4411.83). Rows younger than 5s stay hidden until the vet has claimed or released them; the EA's own entry delay (15-25s) makes this free.
       // OTE auction visibility (2026-09-04, Jean: "the signal disappeared from the app").
       // While OTE-HOLD auctions the entry, the signal is hidden above (by design — no
       // levels yet) and s.trade is parked, so the mobile monitor showed a black hole.
