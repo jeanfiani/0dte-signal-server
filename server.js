@@ -2608,6 +2608,7 @@ function cohortFor(reason) {
   if (/ZONE-MICRO-WF/.test(reason)) return 'ZONE-MICRO-WF'; // inside-zone vetoes skipped because the zone was < 0.5×ATR tall (2026-09-28) — must precede ZONE-VETO
   if (/EOD-CONT-WF/.test(reason)) return 'EOD-CONT-WF'; // with-trend blocks in the last 90min of RTH (2026-09-28, Jean's end-of-session drift hypothesis) — must precede TREND-CONT-WF
   if (/LADDER-77/.test(reason)) return 'LADDER-77'; // proportional 7/7 ladder sim on live XAU fires (2026-09-28)
+  { const _c7 = reason.match(/\b(?:BUY|SELL)-(?:CUT70|CLEAN)\b/); if (_c7) return _c7[0]; } // 70%-of-the-stop counter on live fills (2026-12-06)
   { const _fv = reason.match(/\bFILL-VIA-[A-Z-]+/); if (_fv) return _fv[0]; } // fill-path tally on live fires (2026-11-04) — must precede STALL-FILL-SHADOW
   { const _ds = reason.match(/\bDAY-STRUCT-[A-Z-]+/); if (_ds) return _ds[0]; } // position-in-the-day's-move tally on live fires (2026-11-04)
   { const _eq = reason.match(/\bENTRYQ-[A-Z0-9.<+-]+/); if (_eq) return _eq[0]; } // fill quality inside the structural swing (2026-11-09): CHASE<0.25 / 0.25-0.5 / 0.5-0.75 / DEEP0.75+
@@ -2708,6 +2709,41 @@ function fillViaKey(via) {
   if (/market/.test(v)) return 'MARKET';
   return 'OTHER';
 }
+// ===== DID IT GO 70% OF THE WAY TO ITS STOP? — SHADOW COUNT (2026-12-06, Jean: "yes add it in shadow") ===== Week of
+// 11/29–12/04: buys 7W/8L −$13,768, sells 19W/4L +$41,755. Seven of the eight losing buys were wrong on direction — price
+// went on 2× to 14× the stop distance; wider stops saved none at 1.5×, one at 2×. The other side of the same picture:
+// none of the week's seven winning buys ever went more than 49% of the way to its stop, while a third of the winning
+// sells went 73–85% of the way and came back. So for buys an EARLIER exit, not a wider stop, is the candidate: cutting a
+// buy at 70% of its stop distance would have trimmed each losing buy by ~30% (~$8,700 that week) without touching a
+// winner (the week before, one winning buy had gone 65%). Counted before anything changes: every live fill is tagged at
+// resolution —  <SIDE>-CUT70  it reached 70% of its stop distance before the first target (loss = it went on to the
+// stop, the cut would have saved ~30%; win = it came back, the cut would have cost a winner)
+//               <SIDE>-CLEAN  it won without ever getting that far.
+// A loss always counts as reached. A win is read from the worst adverse move before TP1 (outcomes.adverseFrac); a win
+// without that figure is left untagged. Bar to switch an early exit on for a side, set now: of the fills that reach 70%,
+// at least 85% go on to stop out, over at least 20 cases. Nothing in the exits changes here.
+function cut70Name(entry, outcome) {
+  try {
+    const side = entry && entry.type === 'call' ? 'BUY' : entry && entry.type === 'put' ? 'SELL' : null;
+    if (!side || !/^(XAU|NAS100|BTC)$/.test(String(entry.symbol || ''))) return null;
+    if (outcome === 'loss') return side + '-CUT70';
+    if (outcome === 'win') { const f = entry.outcomes ? +entry.outcomes.adverseFrac : NaN; if (!isFinite(f)) return null; return side + (f >= (parseFloat(process.env.CUT_FRAC) || 0.7) ? '-CUT70' : '-CLEAN'); }
+    return null;
+  } catch (e) { return null; }
+}
+// one pass after boot: fills already graded in the 7-day history get their tag (idempotent — the tag is written on the row)
+setTimeout(() => {
+  try {
+    let n = 0; const add = {};
+    for (const h of signalHistory) {
+      if (!h || h.manual || !h.outcomes || !h.outcomes.fireCohorts || !Array.isArray(h.outcomes.fireCohorts.names)) continue;
+      const fc = h.outcomes.fireCohorts; if (fc.names.some(x => /-(CUT70|CLEAN)$/.test(x))) continue;
+      const nm = cut70Name(h, fc.outcome); if (!nm) continue;
+      fc.names.push(nm); bumpCohortTally(h.symbol, nm, fc.outcome); n++; const k = h.symbol + ' ' + nm + ' ' + fc.outcome; add[k] = (add[k] || 0) + 1;
+    }
+    if (n) { console.log('[' + ts() + '] CUT70 COUNTER seeded from the 7-day history — ' + Object.entries(add).map(([k, v]) => k + ' ×' + v).join(', ') + ' (2026-12-06).'); try { saveSignalHistory(); } catch (e) {} }
+  } catch (e) {}
+}, 27000);
 function fireCohortsOnResolve(sym, entry, outcome) {
   try {
     if (!entry || entry.manual || !entry.outcomes || entry.outcomes.fireCohorts || !outcome) return;
@@ -2720,6 +2756,7 @@ function fireCohortsOnResolve(sym, entry, outcome) {
     if (qb) names.push('ENTRYQ-' + String(qb).toUpperCase()); // fill quality inside the structural swing (2026-11-09)
     if (entry.macdRelease && entry.macdRelease.recov) names.push('MACD-RECOV-LIVE'); // fired through the recovery cell (2026-11-09)
     if (entry.hystWaived) names.push(/^MACD-DEFER/.test(String(entry.hystWaived.gate || '')) ? 'HYST-WAIVED-MACD' : 'HYST-WAIVED'); // fires that exist only because hysteresis is off (2026-11-09)
+    { const _c7 = cut70Name(entry, outcome); if (_c7) names.push(_c7); } // did it go 70% of the way to its stop first? (2026-12-06)
     if (/MACD-TURN-AI/.test(String(entry.score || ''))) names.push('MACD-TURN-AI-LIVE'); // MACD turn + Opus fill, live fills (2026-12-02)
     if (momRangeFiredRow(sym, entry)) { momRangeSeed(); names.push('XAU-MOM-RANGE-FIRED'); } // gold momentum fired while the day regime was RANGE — the record that decides the hold (2026-11-26)
     if (Array.isArray(entry.srWaived)) for (const w of entry.srWaived) names.push('SESSREJ-WAIVED-' + w); // waiver cohorts; net-negative over >=3 withdraws the waiver (2026-11-16)
@@ -22628,7 +22665,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.21-20261203-ea-feed-no-stale-reentry',
+    build: '8.22-20261206-cut70-shadow-counter',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
