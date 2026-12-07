@@ -21516,6 +21516,8 @@ function entryAgentParse(text, snap) {
 //   MACD-TURN-AG-<MODEL>-FILL / -WAIT / -SKIP   and   MACD-TURN-AG-BOTH-FILL / -SPLIT / -NONE-FILL.
 // The test of Jean's idea: "turn + agent says FILL" at >= 70% over >= 25 moves. Nothing trades from this, and these calls
 // are kept out of the agent's own scoreboard, veto count and lessons. MACD_TURN_AGENT=0 stops the calls.
+// (2026-12-07: a FILL that actually FIRES the live lane is the exception — macdTurnFireDecision stores it as the decision
+// of record for that trade, graded and reflected like any live fire.)
 // ===== MACD TURN + OPUS FILL — LIVE ON THE DEMO (2026-12-02, Jean: "I am tempted to MACD turn + Opus fill live as we are
 // still on a demo account, let's do it") ===== The shadow test since 11/24: when the MACD line turns toward a candidate
 // and Opus answers FILL on the entry question, the first leg on the live ladder went 17W/2L (gold 12W/2L, NAS 5W/0L);
@@ -21577,6 +21579,29 @@ function macdTurnAiLiveFire(sym, s, row, dir) {
     return true;
   } catch (e) { try { log(sym, '⚠️ MACD-TURN-AI fire error: ' + String(e).slice(0, 120)); } catch (e2) {} return false; }
 }
+// ===== THE ANSWER THAT FIRES IS THE ANSWER THAT IS GRADED (2026-12-07, Jean: "make sure Opus is learning from its
+// mistake") ===== Until now the FILL that fired a MACD-TURN-AI trade was never written to the agent's record: the lane
+// fired, and seconds later the "every fire is consulted" check asked Opus the same question again — and only that second
+// answer was graded and reflected. 12/06 21:20 gold put: FILL on the turn (fired, stopped −$10), then WAIT on the second
+// ask (filled, scratch) → the record reads "Opus waited" and no lesson was written for a loss its own FILL caused.
+// Now the turn answer itself is stored as the live-fire decision for that trade (same bracket row, same grading, same
+// reflection as any fire), and the second ask is not made (the birth check sees the row already has its decision).
+function macdTurnFireDecision(sym, s, dir, model, snap, p, r) {
+  try {
+    const t = s.trade; if (!t || !t._turnAiLive || !(+t.ep > 0)) return;
+    const now = Date.now(), short = entryAgentShort(model), ep = +t.ep, isC = dir === 'call';
+    const slD = Math.abs(ep - (+t.slPrice)), tpD = Math.abs(ep - (+t.tp1Price)); if (!(slD > 0 && tpD > 0)) return;
+    const h = (s.lastHistEntry && s.lastHistEntry.symbol === sym && s.lastHistEntry.type === dir) ? s.lastHistEntry : null;
+    const id = sym + '-' + now + '-' + short;
+    const dec = { id, ts: now, time: etClock(now), sym, dir, detector: h ? String(h.score || 'MACD-TURN-AI') : 'MACD-TURN-AI', model, short, price: +ep.toFixed(2), atr: +(+(snap && snap.atr) || s._atr || 0).toFixed(2), slDist: +slD.toFixed(2), tpDist: +tpD.toFixed(2), rule: { action: 'fill', via: 'MACD-TURN-AI live (market, fired on this answer)' }, histTs: h ? h.ts : null, feat: (function () { try { return blockFeat(sym, s, dir, ep); } catch (e) { return null; } })(), ms: (r && r.ms) || 0, inTok: (r && r.usage && r.usage.input_tokens) || 0, outTok: (r && r.usage && r.usage.output_tokens) || 0, action: 'fill', confidence: p.confidence, reason: p.reason, note: p.note, turnFire: true };
+    const tok = 'AGENT-' + short + '-FILL-NOW';
+    s.blockedOutcomes = s.blockedOutcomes || [];
+    s.blockedOutcomes.push({ ts: now, time: ts(), symbol: sym, detector: 'AGENT-' + short, type: dir, price: ep, virtualTp1: +(isC ? ep + tpD : ep - tpD).toFixed(2), virtualSl: +(isC ? ep - slD : ep + slD).toFixed(2), maxMin: 240, agentId: id, blockReason: '🤖 ' + tok + ' ' + dir.toUpperCase() + ' @ $' + ep.toFixed(2) + ' — agent says FILL (conf ' + (p.confidence == null ? '?' : p.confidence) + '): "' + (p.reason || '') + '" · rule: fill via MACD-TURN-AI live (fired on this answer) · ' + tok, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null });
+    entryAgent.decisions.push(dec); if (entryAgent.decisions.length > 3000) entryAgent.decisions.shift(); entryAgent.dirty = true;
+    s._agLastTs = s._agLastTs || {}; s._agLastTs[dir] = now; t._agBirthChecked = true; // no second ask for this trade
+    log(sym, '🤖 ENTRY-AGENT ' + short + ' FILL on the MACD turn is the decision of record for this ' + dir.toUpperCase() + ' @ $' + ep.toFixed(2) + ' — graded on the trade, a lesson is written if it stops (no second ask).');
+  } catch (e) { try { log(sym, '⚠️ MACD-TURN fire decision not recorded: ' + String(e).slice(0, 120)); } catch (e2) {} }
+}
 function macdTurnAgentTally(sym, b, outcome) {
   try {
     if (!b || !b.turnAgent || !(outcome === 'win' || outcome === 'loss')) return;
@@ -21608,7 +21633,7 @@ function macdTurnAgentAsk(sym, s, row, dir, price) {
         const p = entryAgentParse(r.text, snap);
         if (p.err || !/^(fill|wait|skip)$/.test(String(p.action))) { entryAgent.stats.errors++; entryAgent.stats.lastErr = p.err || 'no action'; entryAgent.stats.lastErrTs = Date.now(); return; }
         row.turnAgent[short] = p.action;
-        if (short === 'OPUS' && p.action === 'fill') { try { macdTurnAiLiveFire(sym, s, row, dir); } catch (eLF) {} } // live on the demo (2026-12-02)
+        if (short === 'OPUS' && p.action === 'fill') { try { if (macdTurnAiLiveFire(sym, s, row, dir)) macdTurnFireDecision(sym, s, dir, model, snap, p, r); } catch (eLF) {} } // live (2026-12-02); the answer that fires is the graded decision (2026-12-07)
         log(sym, '🤖 MACD-TURN + AGENT ' + short + ' → ' + String(p.action).toUpperCase() + ' on the ' + dir.toUpperCase() + ' turn @ $' + (+price).toFixed(2) + (p.confidence != null ? ' (conf ' + p.confidence + ')' : '') + ' — "' + String(p.reason || '').slice(0, 120) + '" [shadow, tallied when the turn row resolves]');
         if (row.closed) macdTurnAgentTally(sym, row, row.outcome); // the row resolved before the answer came back
       } catch (eOne) {}
@@ -21837,6 +21862,7 @@ const AGENT_REFLECT_SYSTEM = [
   'You are reviewing ONE of your own past decisions on an intraday CFD scalping desk (XAUUSD / NAS100 / BTCUSD, brackets of about 1-2 ATR). You get: the decision and the reason you gave, the bucketed market features at that moment, the gate involved (for a gate review), and what the market then did on that bracket.',
   'Write ONE lesson as a rule for the next similar case, in the form "When <2-4 concrete conditions taken from the features>, <do this> — because <what happened>". Max 220 characters. Be specific to the pattern (use the feature buckets: leg extension, latch, ms trend, zone age/touches/position, momentum accel, session, regime, RSI), not generic advice.',
   'If the decision was WRONG, the lesson must change what you would do next time. If it was RIGHT, the lesson is a confirmation of what to keep doing.',
+  'When the decision was wrong, the message names the action that would have been right in hindsight. The lesson MUST lead to that action in the same conditions. Never recommend an action that lost here: do not say "take the fill now" when the fill-now bracket lost, and do not say "wait for a retest" when the wait filled and lost or never filled a winner.',
   'Choose 2-4 tags from this fixed list that identify the pattern: ' + AGENT_LESSON_TAGS.join(', ') + '.',
   'Answer with ONE JSON object and nothing else: {"lesson":"...","tags":["...","..."],"kind":"mistake"|"confirmation"}'
 ].join('\n');
@@ -21849,23 +21875,47 @@ function entryAgentDecisionVerdict(d) {
   if (d.action === 'wait') { if (/^filled/.test(d.waitResult || '')) return d.fillOutcome === 'win' ? 'right' : d.fillOutcome === 'loss' ? 'wrong' : null; if (d.waitResult) return o === 'loss' ? 'right' : o === 'win' ? 'wrong' : null; return null; }
   return null;
 }
+// HINDSIGHT (2026-12-07): which action would have been right, from the graded brackets. Given to the lesson writer for
+// every WRONG decision, because without it a WAIT that filled and lost was being turned into "take the fill now" even
+// when filling now lost as well (12/06 20:52 gold RIDE put, 12/07 02:01 NAS put) — a lesson pointing at a second loser.
+function entryAgentHindsight(d) {
+  try {
+    const o = d.nowOutcome;
+    if (d.kind === 'unblock') return o === 'win' ? { act: 'unblock', why: 'the refused candidate won on its bracket' } : o === 'loss' ? { act: 'uphold', why: 'the refused candidate lost on its bracket' } : null;
+    const wf = /^filled/.test(d.waitResult || '') ? (d.fillOutcome || null) : null;
+    const unfilled = d.action === 'wait' && d.waitResult && !/^filled/.test(d.waitResult);
+    if (o === 'win') return { act: 'fill', why: 'the fill-now bracket won' + (wf === 'win' ? ' (the wait also filled and won)' : wf === 'loss' ? '; the wait filled at another price and lost' : unfilled ? '; the wait never filled' : '') };
+    if (o === 'loss') {
+      if (wf === 'win') return { act: 'wait', why: 'filling now lost, the limit filled and won' };
+      return { act: 'skip', why: 'the fill-now bracket lost' + (wf === 'loss' ? ' and the wait filled and lost too — no entry here made money' : unfilled ? ' and the wait never filled' : '') };
+    }
+    return null;
+  } catch (e) { return null; }
+}
+function agentLessonLive(l) { return !!l && (l.live === true || (l.live === undefined && l.where === 'entry' && !l.gate)); } // written on a signal the bot fired (not a shadow candidate, not a gate review)
+// cap 400 — shadow-test lessons go first; lessons from real fires stay 30 days. The refused-signals test writes ~150
+// lessons a day, so at a flat "oldest out" a real loss left the store in under three days (2026-12-07).
+function entryAgentLessonKeep() {
+  try { const now = Date.now(); while (entryAgent.lessons.length > 400) { let i = entryAgent.lessons.findIndex(l => !(agentLessonLive(l) && now - l.ts < 30 * 86400000)); if (i < 0) i = 0; entryAgent.lessons.splice(i, 1); } } catch (e) {}
+}
 function entryAgentQueueReflect(d, row) {
   try {
     if (process.env.ENTRY_AGENT_REFLECT === '0' || !entryAgentEnabled() || d.reflected || d.detector === 'HAND') return;
     const v = entryAgentDecisionVerdict(d); if (!v) return;
     if (v === 'right' && Math.random() > 0.3) { d.reflected = 'skipped-sample'; return; } // confirmations: a 30% sample is enough
     d.reflected = 'queued'; entryAgent.reflectQ.push({ id: d.id, verdict: v, mfe: row && row.mfe, closedMin: (row && row.closedTs && row.ts) ? Math.round((row.closedTs - row.ts) / 60000) : null });
-    if (entryAgent.reflectQ.length > 60) entryAgent.reflectQ.shift();
+    if (entryAgent.reflectQ.length > 120) entryAgent.reflectQ.shift();
   } catch (e) {}
 }
 async function entryAgentReflectOne(q) {
-  const d = entryAgent.decisions.find(x => x.id === q.id); if (!d) return;
+  const d = q.d || entryAgent.decisions.find(x => x.id === q.id); if (!d) return;
   try {
     const what = d.kind === 'unblock'
       ? ('GATE REVIEW: the ' + d.gate + ' gate refused a ' + d.detector + ' ' + d.dir.toUpperCase() + ' @ $' + d.price + '; you said ' + String(d.action).toUpperCase() + ' (confidence ' + d.confidence + ') because: "' + (d.reason || '') + '". What happened on the refused candidate\'s bracket: ' + d.nowOutcome + (q.mfe != null ? ', ran at most $' + (+q.mfe).toFixed(2) + ' in its favour' : '') + (q.closedMin != null ? ', resolved in ' + q.closedMin + ' min' : '') + '. Your verdict was ' + q.verdict.toUpperCase() + '.')
-      : ('ENTRY DESK' + (d.kind === 'refused' ? ' (shadow candidate)' : '') + ': a ' + d.detector + ' ' + d.dir.toUpperCase() + ' fired @ $' + d.price + ' (ATR ' + d.atr + ', stop $' + d.slDist + ', target $' + d.tpDist + '); the rule ' + (d.kind === 'refused' ? 'did not trade it' : 'said ' + (d.rule ? d.rule.action + (d.rule.limit ? ' @ ' + d.rule.limit : '') : '?')) + '; you said ' + String(d.action).toUpperCase() + (d.action === 'wait' ? ' @ ' + d.limit + ' for ' + d.windowSec + 's' : '') + ' (confidence ' + d.confidence + ') because: "' + (d.reason || '') + '". What happened: fill-now bracket → ' + d.nowOutcome + (d.waitResult ? '; your wait → ' + d.waitResult + (d.fillOutcome ? ' → ' + d.fillOutcome : '') : '') + (q.mfe != null ? '; ran at most $' + (+q.mfe).toFixed(2) + ' in its favour' : '') + (d.ruleOutcome ? '; the rule\'s own trade → ' + d.ruleOutcome : '') + '. Your decision was ' + q.verdict.toUpperCase() + '.');
+      : ('ENTRY DESK' + (d.kind === 'refused' ? ' (shadow candidate)' : '') + ': a ' + d.detector + ' ' + d.dir.toUpperCase() + ' fired @ $' + d.price + ' (ATR ' + d.atr + ', stop $' + d.slDist + ', target $' + d.tpDist + '); the rule ' + (d.kind === 'refused' ? 'did not trade it' : d.turnFire ? 'fired a REAL trade at market on your answer' : 'said ' + (d.rule ? d.rule.action + (d.rule.limit ? ' @ ' + d.rule.limit : '') : '?')) + '; you said ' + String(d.action).toUpperCase() + (d.action === 'wait' ? ' @ ' + d.limit + ' for ' + d.windowSec + 's' : '') + ' (confidence ' + d.confidence + ') because: "' + (d.reason || '') + '". What happened: fill-now bracket → ' + d.nowOutcome + (d.waitResult ? '; your wait → ' + d.waitResult + (d.fillOutcome ? ' → ' + d.fillOutcome : '') : '') + (q.mfe != null ? '; ran at most $' + (+q.mfe).toFixed(2) + ' in its favour' : '') + (d.ruleOutcome ? '; the rule\'s own trade → ' + d.ruleOutcome : '') + '. Your decision was ' + q.verdict.toUpperCase() + '.');
     const feat = d.feat ? Object.fromEntries(Object.entries(d.feat).filter(([k, v]) => v !== null && typeof v !== 'object')) : null;
-    const userText = what + '\nFeatures at the time (bucketed): ' + JSON.stringify(feat) + '\nSymbol ' + d.sym + ', ' + d.time + ' ET.';
+    const hind = q.verdict === 'wrong' ? entryAgentHindsight(d) : null;
+    const userText = what + (hind ? '\nIn hindsight the right action here was ' + hind.act.toUpperCase() + ' — ' + hind.why + '. Write the lesson so that it leads to ' + hind.act.toUpperCase() + ' in these conditions.' : '') + '\nFeatures at the time (bucketed): ' + JSON.stringify(feat) + '\nSymbol ' + d.sym + ', ' + d.time + ' ET.';
     const model = process.env.ENTRY_AGENT_REFLECT_MODEL || 'claude-haiku-5-5';
     entryAgent.stats.calls++;
     const r = await entryAgentCall(model, userText, 20000, AGENT_REFLECT_SYSTEM);
@@ -21874,13 +21924,41 @@ async function entryAgentReflectOne(q) {
     let j = null; for (const m of String(r.text || '').match(/\{[^{}]*\}/g) || []) { try { const c = JSON.parse(m); if (c && c.lesson) { j = c; break; } } catch (e) {} }
     if (!j) { d.reflected = 'unparsed'; return; }
     const tags = (Array.isArray(j.tags) ? j.tags : []).map(t => String(t).toLowerCase().trim()).filter(t => AGENT_LESSON_TAGS.indexOf(t) >= 0).slice(0, 4).sort();
-    const L = { id: 'L-' + d.id, ts: Date.now(), decTs: d.ts, sym: d.sym, dir: d.dir, model: d.short, kind: (q.verdict === 'wrong' ? 'mistake' : 'confirmation'), where: d.kind === 'unblock' ? 'review' : 'entry', action: d.action, gate: d.gate || null, detector: String(d.detector || '').replace(/[⬆⬇]/g, ''), outcome: d.nowOutcome, mfe: q.mfe != null ? +(+q.mfe).toFixed(2) : null, tags, key: tags.join('|'), text: String(j.lesson || '').slice(0, 240), sess: d.feat && d.feat.sessB, regime: d.feat && d.feat.regime };
-    entryAgent.lessons.push(L); if (entryAgent.lessons.length > 400) entryAgent.lessons.shift();
+    const L = { id: 'L-' + d.id, ts: Date.now(), decTs: d.ts, sym: d.sym, dir: d.dir, model: d.short, kind: (q.verdict === 'wrong' ? 'mistake' : 'confirmation'), where: d.kind === 'unblock' ? 'review' : 'entry', action: d.action, gate: d.gate || null, detector: String(d.detector || '').replace(/[⬆⬇]/g, ''), outcome: d.nowOutcome, mfe: q.mfe != null ? +(+q.mfe).toFixed(2) : null, tags, key: tags.join('|'), text: String(j.lesson || '').slice(0, 240), sess: d.feat && d.feat.sessB, regime: d.feat && d.feat.regime, live: !d.kind, hind: hind ? hind.act : (q.verdict === 'wrong' ? '?' : 'ok'), turn: d.turnFire ? true : undefined };
+    const _oldL = entryAgent.lessons.findIndex(x => x.id === L.id); if (_oldL >= 0) entryAgent.lessons.splice(_oldL, 1); // a re-written lesson replaces the old wording
+    entryAgent.lessons.push(L); entryAgentLessonKeep();
     entryAgent.stats.reflections = (entryAgent.stats.reflections || 0) + 1; d.reflected = 'done'; d.lessonId = L.id; entryAgent.dirty = true;
+    if (q.fixOf) { const _o = entryAgent.decisions.find(x => x.id === q.fixOf); if (_o) _o.turnFix = L.id; }
     log(d.sym, '🧠 LESSON (' + L.kind + ', ' + L.where + ' ' + String(d.action).toUpperCase() + (L.gate ? ' on ' + L.gate : '') + ') — ' + L.text + ' [' + tags.join(', ') + ']');
   } catch (e) { d.reflected = 'error'; }
 }
 setInterval(() => { try { if (!entryAgent.reflectQ.length || !entryAgentEnabled() || process.env.ENTRY_AGENT_REFLECT === '0') return; const batch = entryAgent.reflectQ.splice(0, 2); for (const q of batch) entryAgentReflectOne(q); } catch (e) {} }, 30000).unref();
+// ONE-TIME REPAIR AT BOOT (2026-12-07), safe to re-run: (1) "mistake" lessons written on a WAIT that filled and lost are
+// written again with the hindsight line (several said "take the fill now" about an entry that lost at market too);
+// (2) MACD-TURN-AI trades that stopped while the record holds only the second ask's WAIT / SKIP get the lesson their
+// firing FILL never had (12/06 21:20 gold put). AGENT_LESSON_REPAIR=0 skips it.
+function entryAgentLessonRepair() {
+  try {
+    if (!entryAgentEnabled() || process.env.ENTRY_AGENT_REFLECT === '0' || process.env.AGENT_LESSON_REPAIR === '0') return null;
+    const now = Date.now(); let nW = 0, nT = 0;
+    const W = entryAgent.lessons.filter(l => l.kind === 'mistake' && l.action === 'wait' && l.outcome === 'loss' && l.hind === undefined && l.where === 'entry').slice(-40);
+    for (const l of W) {
+      const d = entryAgent.decisions.find(x => 'L-' + x.id === l.id);
+      if (!d || entryAgentDecisionVerdict(d) !== 'wrong' || entryAgent.reflectQ.some(q => q.id === d.id)) continue;
+      d.reflected = 'queued'; entryAgent.reflectQ.push({ id: d.id, verdict: 'wrong', mfe: l.mfe, closedMin: null, redo: true }); nW++;
+    }
+    for (const d of entryAgent.decisions) {
+      if (d.kind || d.err || d.turnFix || d.turnFire || now - d.ts > 7 * 86400000) continue;
+      if (!/MACD-TURN-AI/.test(String(d.detector || '')) || d.action === 'fill' || d.ruleOutcome !== 'loss') continue;
+      const id2 = d.id + '-TURN'; if (entryAgent.lessons.some(l => l.id === 'L-' + id2) || entryAgent.reflectQ.some(q => q.id === id2)) continue;
+      const syn = Object.assign({}, d, { id: id2, action: 'fill', turnFire: true, confidence: '?', reason: 'FILL on the MACD turn (the wording of that answer was not kept). Asked again seconds later you said ' + String(d.action).toUpperCase() + ': ' + String(d.reason || '').slice(0, 200), nowOutcome: 'loss', waitResult: undefined, fillOutcome: undefined, limit: undefined, windowSec: undefined, reflected: null, lessonId: undefined });
+      entryAgent.reflectQ.push({ id: id2, verdict: 'wrong', mfe: d.nowMfe, closedMin: null, d: syn, fixOf: d.id }); nT++;
+    }
+    if (nW || nT) { entryAgent.dirty = true; console.log('[' + ts() + '] 🧠 LESSON REPAIR — ' + nW + ' wait-and-lost lesson(s) queued to be written again with the right action, ' + nT + ' MACD-turn loss(es) queued for the lesson the firing FILL never got.'); }
+    return { waitRedo: nW, turnFix: nT };
+  } catch (e) { return null; }
+}
+setTimeout(entryAgentLessonRepair, 45000).unref();
 // the lessons a consult should see: per-symbol clusters first, then cross-symbol; mistakes weighted by count × recency
 // SESSION-BOUND LESSONS (2026-11-04, the 11/04 NAS RIDE at the crest of an 8.5×ATR open squeeze): overnight the agent
 // wrote six "don't uphold the extended-leg refusal, the ride kept running" lessons — all earned in Asia/London grinds —
@@ -21902,8 +21980,14 @@ function entryAgentLessonsFor(sym, dir) {
       const c = cl[k] = cl[k] || { kind: l.kind, key: l.key, tags: l.tags, own: l.sym === sym, n: 0, firstTs: l.ts, lastTs: 0, text: '', syms: new Set(), dirs: new Set(), netMfe: 0, sess: {} };
       c.n++; if (l.ts < c.firstTs) c.firstTs = l.ts; if (l.ts > c.lastTs) { c.lastTs = l.ts; c.text = l.text; } c.syms.add(l.sym); c.dirs.add(l.dir);
       const ls = l.sess || 'unknown'; c.sess[ls] = (c.sess[ls] || 0) + 1;
+      // REAL TRADE LOSSES FIRST (2026-12-07): a mistake written on a signal the bot fired and that stopped. 12/06: the
+      // lessons for the 19:31 buy at the high and the 20:01 sell at the low were written within minutes — and never shown,
+      // because the list is the top 8 by count and every slot was held by a 2× "you skipped a winner, take the fill" pattern
+      // from the refused-signals test. Up to 3 of the 8 slots now go to the most recent real losses on this symbol; they are
+      // not withheld by session (they only ever say "be more careful") and not dropped by the self-check.
+      if (l.kind === 'mistake' && l.outcome === 'loss' && agentLessonLive(l) && (l.hind === undefined ? l.action === 'fill' : (l.hind === 'skip' || l.hind === 'wait'))) { c.real = (c.real || 0) + 1; if (l.ts >= (c.realTs || 0)) { c.realTs = l.ts; c.realText = l.text; } }
     }
-    const sessBound = c => c.kind === 'mistake' && (c.tags || []).some(t => AGENT_SESSION_BOUND_TAGS.indexOf(t) >= 0);
+    const sessBound = c => !c.real && c.kind === 'mistake' && (c.tags || []).some(t => AGENT_SESSION_BOUND_TAGS.indexOf(t) >= 0);
     const earnedHere = c => !sess || (c.sess[sess] || 0) > 0;
     const sessNote = c => (sessBound(c) && !earnedHere(c)) ? '; learned in ' + Object.keys(c.sess).filter(k => k !== 'unknown').join('/') + ' only — UNPROVEN in ' + sess + ', do not act on it here by itself' : '';
     // SELF-CHECK (2026-10-29): a lesson is only as good as its record. For each mistake cluster, count the confirmations of
@@ -21912,15 +21996,16 @@ function entryAgentLessonsFor(sym, dir) {
     const held = (c) => L.filter(l => l.kind === 'confirmation' && l.key === c.key && l.ts > c.firstTs).length;
     const repeats = (c) => Math.max(0, c.n - 1);
     const score = c => c.n * (c.own ? 2 : 1) * (1 + Math.max(0, 1 - (now - c.lastTs) / (14 * 86400000)));
-    const fmt = c => (c.n + '× ' + (c.own ? '' : '(' + Array.from(c.syms).join('/') + ') ') + c.text + ' [' + c.tags.join(', ') + '; last ' + new Date(c.lastTs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' }) + (c.kind === 'mistake' ? '; since written: held ' + held(c) + '×, repeated ' + repeats(c) + '×' : '') + sessNote(c) + ']');
-    const Mall = Object.values(cl).filter(c => c.kind === 'mistake').filter(c => { const h = held(c), r = repeats(c); return !(h + r >= 3 && h < r); }).sort((a, b) => score(b) - score(a));
+    const fmt = c => ((c.real ? 'REAL TRADE LOSS' + (c.real > 1 ? ' ×' + c.real : '') + ' — ' : c.n + '× ') + (c.own ? '' : '(' + Array.from(c.syms).join('/') + ') ') + (c.real ? c.realText : c.text) + ' [' + c.tags.join(', ') + '; last ' + new Date(c.lastTs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' }) + (c.kind === 'mistake' ? '; since written: held ' + held(c) + '×, repeated ' + repeats(c) + '×' : '') + sessNote(c) + ']');
+    const Mall = Object.values(cl).filter(c => c.kind === 'mistake').filter(c => { if (c.real) return true; const h = held(c), r = repeats(c); return !(h + r >= 3 && h < r); }).sort((a, b) => score(b) - score(a));
+    const Rl = Mall.filter(c => c.real && c.own && now - c.realTs < 14 * 86400000).sort((a, b) => b.realTs - a.realTs).slice(0, 3);
     // session split: proven-here lessons stay in the main list; session-bound ones never earned in this session go to a
     // demoted list (and in NY-AM are dropped outright — the open is where chasing the night's lesson cost the most)
-    const M = Mall.filter(c => !sessBound(c) || earnedHere(c)).slice(0, 8).map(fmt);
+    const M = Rl.concat(Mall.filter(c => Rl.indexOf(c) < 0).filter(c => !sessBound(c) || earnedHere(c)).slice(0, 8 - Rl.length)).map(fmt);
     const U = (sess === 'ny-am') ? [] : Mall.filter(c => sessBound(c) && !earnedHere(c)).slice(0, 3).map(fmt);
     const C = Object.values(cl).filter(c => c.kind === 'confirmation').sort((a, b) => score(b) - score(a)).slice(0, 4).map(fmt);
     if (!M.length && !C.length && !U.length) return null;
-    const out = { lessons_from_my_mistakes: M, what_has_worked: C, note: 'rules written by you after grading your own past decisions (count × pattern); follow a matching lesson unless you can state what is different this time' };
+    const out = { lessons_from_my_mistakes: M, what_has_worked: C, note: 'rules written by you after grading your own past decisions (count × pattern); follow a matching lesson unless you can state what is different this time' + (Rl.length ? '. Entries marked REAL TRADE LOSS are trades that were actually taken and stopped — weigh them before the others, which come from shadow candidates' : '') };
     if (U.length) out.unproven_in_this_session = U; // demoted: learned elsewhere, never confirmed in the current session
     if (sess === 'ny-am' && Mall.some(c => sessBound(c) && !earnedHere(c))) out.session_note = 'NY-AM: your chase / overturn-the-gate lessons were all earned in Asia or London and are withheld here until one is earned in NY-AM. The first pullback after a vertical open move is where those moves END, not where they continue.';
     return out;
@@ -22055,8 +22140,8 @@ app.get('/agent', (req, res) => {
     const st = entryAgent.stats;
     const cost = { calls: st.calls, errors: st.errors, avgMs: st.calls ? Math.round(st.msSum / st.calls) : 0, inTok: st.inTok, outTok: st.outTok, lastErr: st.lastErr, lastErrAt: st.lastErrTs ? new Date(st.lastErrTs).toISOString() : null };
     const _vs = agentVetoStats();
-    if (req.query.lessons) { const Ls = entryAgent.lessons.filter(l => !req.query.sym || l.sym === String(req.query.sym).toUpperCase()); return res.json({ count: entryAgent.lessons.length, reflections: entryAgent.stats.reflections || 0, queued: entryAgent.reflectQ.length, by_symbol: Object.fromEntries(['XAU', 'BTC', 'NAS100'].map(sy => [sy, entryAgentLessonsFor(sy, 'call')])), recent: Ls.slice(-40).reverse().map(l => ({ time: new Date(l.decTs).toISOString().slice(0, 16), sym: l.sym, dir: l.dir, model: l.model, kind: l.kind, where: l.where, action: l.action, gate: l.gate, outcome: l.outcome, mfe: l.mfe, tags: l.tags, lesson: l.text })) }); }
-    res.json({ enabled: entryAgentEnabled(), mode: agentVetoArmed() ? 'VETO LIVE (consensus skip cancels/flattens live fires); entries still rule-based' : 'shadow', veto: { armed: agentVetoArmed(), right: _vs.right, wrong: _vs.wrong, pending: _vs.pending, pct: _vs.pct, bar: (Math.round((parseFloat(process.env.AGENT_VETO_BAR) || 0.70) * 100)) + '% over ' + (parseInt(process.env.AGENT_VETO_MIN, 10) || 15) + ' (rolling 30d)', force: process.env.AGENT_VETO_LIVE || null }, refusedEntry: { question: process.env.AGENT_BLOCK_QUESTION === 'review' ? 'unblock / uphold (legacy review, AGENT_BLOCK_QUESTION=review)' : 'entry: fill / wait / skip — the same question as a live fire, on the refused candidate\'s own bracket, with no gate shown', bar: 'FILL verdicts ≥70% winners over ≥25 resolved (per model; per gate in the cohort tally AGENT-<MODEL>-REFUSED-FILL-<GATE>)', macdTurn: 'MACD-TURN-AG-<MODEL>-FILL / -BOTH-FILL in the cohort tally, same bar' }, gateReview: { enabled: entryAgentEnabled() && process.env.AGENT_UNBLOCK !== '0', models: gateReviewModels(), gates: GATE_AGENT_RE.source, minSec: parseInt(process.env.AGENT_UNBLOCK_MIN_SEC, 10) || 90, bar: 'UNBLOCK verdicts ≥60% winners over ≥25 resolved per gate, and UPHOLD verdicts at least as right as the gate itself (see /gate-score)' }, models: entryAgentModels(), effort: process.env.ENTRY_AGENT_EFFORT || 'low', bar: 'agent beats the rule by ≥8 pts of W/(W+L) over ≥40 decisions, or ≥60% on its own', since: new Date(since).toISOString(), board, cost, waitsOpen: Object.fromEntries(Object.entries(entryAgent.waits).map(([k, v]) => [k, v.length])), recent: D.slice(-(parseInt(req.query.limit, 10) || 30)).reverse().map(d => ({ time: d.time, sym: d.sym, dir: d.dir, det: d.detector, kind: d.kind || 'entry', gate: d.gate || undefined, model: d.short, action: d.action, limit: d.limit, window: d.windowSec, conf: d.confidence, reason: d.reason, err: d.err || undefined, rule: d.rule, nowOutcome: d.nowOutcome || null, waitResult: d.waitResult || null, fillOutcome: d.fillOutcome || null, ruleOutcome: d.ruleOutcome || null, ms: d.ms })) });
+    if (req.query.lessons) { const Ls = entryAgent.lessons.filter(l => !req.query.sym || l.sym === String(req.query.sym).toUpperCase()); return res.json({ count: entryAgent.lessons.length, reflections: entryAgent.stats.reflections || 0, queued: entryAgent.reflectQ.length, by_symbol: Object.fromEntries(['XAU', 'BTC', 'NAS100'].map(sy => [sy, entryAgentLessonsFor(sy, 'call')])), recent: Ls.slice(-40).reverse().map(l => ({ time: new Date(l.decTs).toISOString().slice(0, 16), sym: l.sym, dir: l.dir, model: l.model, kind: l.kind, where: l.where, action: l.action, gate: l.gate, outcome: l.outcome, mfe: l.mfe, tags: l.tags, lesson: l.text, live: agentLessonLive(l) || undefined, hind: l.hind, det: l.detector })) }); }
+    res.json({ enabled: entryAgentEnabled(), mode: agentVetoArmed() ? 'VETO LIVE (consensus skip cancels/flattens live fires); entries still rule-based' : 'shadow', veto: { armed: agentVetoArmed(), right: _vs.right, wrong: _vs.wrong, pending: _vs.pending, pct: _vs.pct, bar: (Math.round((parseFloat(process.env.AGENT_VETO_BAR) || 0.70) * 100)) + '% over ' + (parseInt(process.env.AGENT_VETO_MIN, 10) || 15) + ' (rolling 30d)', force: process.env.AGENT_VETO_LIVE || null }, refusedEntry: { question: process.env.AGENT_BLOCK_QUESTION === 'review' ? 'unblock / uphold (legacy review, AGENT_BLOCK_QUESTION=review)' : 'entry: fill / wait / skip — the same question as a live fire, on the refused candidate\'s own bracket, with no gate shown', bar: 'FILL verdicts ≥70% winners over ≥25 resolved (per model; per gate in the cohort tally AGENT-<MODEL>-REFUSED-FILL-<GATE>)', macdTurn: 'MACD-TURN-AG-<MODEL>-FILL / -BOTH-FILL in the cohort tally, same bar' }, gateReview: { enabled: entryAgentEnabled() && process.env.AGENT_UNBLOCK !== '0', models: gateReviewModels(), gates: GATE_AGENT_RE.source, minSec: parseInt(process.env.AGENT_UNBLOCK_MIN_SEC, 10) || 90, bar: 'UNBLOCK verdicts ≥60% winners over ≥25 resolved per gate, and UPHOLD verdicts at least as right as the gate itself (see /gate-score)' }, models: entryAgentModels(), effort: process.env.ENTRY_AGENT_EFFORT || 'low', bar: 'agent beats the rule by ≥8 pts of W/(W+L) over ≥40 decisions, or ≥60% on its own', since: new Date(since).toISOString(), board, cost, waitsOpen: Object.fromEntries(Object.entries(entryAgent.waits).map(([k, v]) => [k, v.length])), recent: D.slice(-(parseInt(req.query.limit, 10) || 30)).reverse().map(d => ({ time: d.time, sym: d.sym, dir: d.dir, det: d.detector, kind: d.kind || 'entry', gate: d.gate || undefined, model: d.short, action: d.action, limit: d.limit, window: d.windowSec, conf: d.confidence, reason: d.reason, err: d.err || undefined, rule: d.rule, nowOutcome: d.nowOutcome || null, waitResult: d.waitResult || null, fillOutcome: d.fillOutcome || null, ruleOutcome: d.ruleOutcome || null, ms: d.ms, fired: d.turnFire || undefined, lesson: d.lessonId ? true : undefined })) });
   } catch (e) { res.status(500).json({ error: String(e) }); }
 });
 
@@ -22196,8 +22281,20 @@ global._eaEvtTs = global._eaEvtTs || {};
 // balance×scale, else the account whose fills carry the most lots. Other accounts are recorded (eaFillOther /
 // eaCloseOther) but never book, never reconcile, never end a trade.
 global._acctLots = global._acctLots || {};
+// THE LEDGER FOLLOWS THE TERMINAL THAT IS CONNECTED (2026-12-07): Jean moved the EA from the demo login to a live login on
+// the same terminal. The rule above was written for two terminals running side by side; with a registry (or a LEDGER_ACCT)
+// that still names the old account, the only connected terminal would be treated as "secondary" — its fills recorded
+// only, its closes never ending the server trade, nothing on the app. When exactly ONE account has polled in the last
+// 3 minutes, that account drives the ledger, whatever the registry or LEDGER_ACCT say. With two or more connected (or
+// none), the old rule applies and LEDGER_ACCT decides.
+function liveEaAccts() { try { const A = global._eaAccts || {}; const now = Date.now(); return Object.keys(A).filter(a => now - A[a] < 180000); } catch (e) { return []; } }
 function ledgerAcct() {
   try {
+    const _live = liveEaAccts();
+    if (_live.length === 1) {
+      if (global._ledgerNow !== _live[0]) { const _prev = global._ledgerNow || null; global._ledgerNow = _live[0]; console.log('[' + ts() + '] 🏦 LEDGER ACCOUNT → ' + _live[0] + ' — the only terminal connected' + (_prev ? ' (was ' + _prev + ')' : '') + (process.env.LEDGER_ACCT && String(process.env.LEDGER_ACCT) !== _live[0] ? '; LEDGER_ACCT names ' + process.env.LEDGER_ACCT + ', which is not connected' : '') + ' (2026-12-07).'); }
+      return _live[0];
+    }
     if (process.env.LEDGER_ACCT) return String(process.env.LEDGER_ACCT);
     const ids = Object.keys(eaAccounts || {});
     if (ids.length) return ids.sort((a, b) => ((eaAccounts[b].balance || 0) * (eaAccounts[b].scale || 1)) - ((eaAccounts[a].balance || 0) * (eaAccounts[a].scale || 1)))[0];
@@ -22665,7 +22762,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.22-20261206-cut70-shadow-counter',
+    build: '8.24-20261207-opus-lessons-from-real-losses',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
