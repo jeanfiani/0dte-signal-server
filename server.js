@@ -18500,6 +18500,7 @@ function retraceDriftAgentAsk(sym, s, row, price, sl, tp1) {
         const p = entryAgentParse(r.text, snap);
         if (p.err || !/^(fill|wait|skip)$/.test(String(p.action))) { entryAgent.stats.errors++; entryAgent.stats.lastErr = p.err || 'no action'; entryAgent.stats.lastErrTs = Date.now(); return; }
         row.driftAgent[short] = p.action;
+        row.driftAgentWhy = row.driftAgentWhy || {}; row.driftAgentWhy[short] = agentWhy(p, snap); // reason kept (2026-12-07)
         log(sym, '🤖 DRIFT BUY + AGENT ' + short + ' → ' + String(p.action).toUpperCase() + ' on the held retrace buy @ $' + (+price).toFixed(2) + (p.confidence != null ? ' (conf ' + p.confidence + ')' : '') + ' — "' + String(p.reason || '').slice(0, 120) + '" [shadow, tallied when the twin row resolves]');
         if (row.closed) driftAgentTally(sym, row, row.outcome);
       } catch (eOne) {}
@@ -21586,6 +21587,18 @@ function macdTurnAiLiveFire(sym, s, row, dir) {
 // ask (filled, scratch) → the record reads "Opus waited" and no lesson was written for a loss its own FILL caused.
 // Now the turn answer itself is stored as the live-fire decision for that trade (same bracket row, same grading, same
 // reflection as any fire), and the second ask is not made (the birth check sees the row already has its decision).
+// THE REASON IS KEPT WITH THE ANSWER (2026-12-07, Jean: "yes ask for the reasons for each decision"). The MACD-turn ask and
+// the held-drift-buy ask kept only fill / wait / skip on their row — the wording went to the console and was lost. 12/07:
+// eleven gold turns, no FILL, eight of them winners, and no way to read why. Now each answer stores its reason, confidence,
+// wait limit, the counter-case, whether it cites a lesson, and how many lessons (and real-trade-loss lessons) it was shown.
+// /agent?turns=1[&sym=XAU][&days=N] lists them with what the market then did.
+function agentWhy(p, snap) {
+  try {
+    const L = (snap && snap.my_lessons && snap.my_lessons.lessons_from_my_mistakes) || [];
+    const why = String((p && p.reason) || '').slice(0, 200);
+    return { conf: p.confidence == null ? null : p.confidence, why, limit: p.action === 'wait' ? p.limit : undefined, counter: p.counter || undefined, citesLesson: /lesson/i.test(why) || undefined, lessonsShown: L.length, realLossShown: L.filter(x => /^REAL TRADE LOSS/.test(String(x))).length };
+  } catch (e) { return { why: String((p && p.reason) || '').slice(0, 200) }; }
+}
 function macdTurnFireDecision(sym, s, dir, model, snap, p, r) {
   try {
     const t = s.trade; if (!t || !t._turnAiLive || !(+t.ep > 0)) return;
@@ -21633,6 +21646,7 @@ function macdTurnAgentAsk(sym, s, row, dir, price) {
         const p = entryAgentParse(r.text, snap);
         if (p.err || !/^(fill|wait|skip)$/.test(String(p.action))) { entryAgent.stats.errors++; entryAgent.stats.lastErr = p.err || 'no action'; entryAgent.stats.lastErrTs = Date.now(); return; }
         row.turnAgent[short] = p.action;
+        row.turnAgentWhy = row.turnAgentWhy || {}; row.turnAgentWhy[short] = agentWhy(p, snap); // reason kept (2026-12-07)
         if (short === 'OPUS' && p.action === 'fill') { try { if (macdTurnAiLiveFire(sym, s, row, dir)) macdTurnFireDecision(sym, s, dir, model, snap, p, r); } catch (eLF) {} } // live (2026-12-02); the answer that fires is the graded decision (2026-12-07)
         log(sym, '🤖 MACD-TURN + AGENT ' + short + ' → ' + String(p.action).toUpperCase() + ' on the ' + dir.toUpperCase() + ' turn @ $' + (+price).toFixed(2) + (p.confidence != null ? ' (conf ' + p.confidence + ')' : '') + ' — "' + String(p.reason || '').slice(0, 120) + '" [shadow, tallied when the turn row resolves]');
         if (row.closed) macdTurnAgentTally(sym, row, row.outcome); // the row resolved before the answer came back
@@ -22140,6 +22154,21 @@ app.get('/agent', (req, res) => {
     const st = entryAgent.stats;
     const cost = { calls: st.calls, errors: st.errors, avgMs: st.calls ? Math.round(st.msSum / st.calls) : 0, inTok: st.inTok, outTok: st.outTok, lastErr: st.lastErr, lastErrAt: st.lastErrTs ? new Date(st.lastErrTs).toISOString() : null };
     const _vs = agentVetoStats();
+    if (req.query.turns) { // every MACD-turn and held-drift-buy answer with its reason and what the market then did (2026-12-07)
+      const _days = Math.min(14, parseFloat(req.query.days) || 1), _cut = Date.now() - _days * 86400000, _rows = [];
+      const _when = t => new Date(t).toLocaleString('en-US', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+      for (const sy of ['XAU', 'NAS100', 'BTC']) {
+        if (req.query.sym && sy !== String(req.query.sym).toUpperCase()) continue;
+        for (const b of (S[sy] && S[sy].blockedOutcomes) || []) {
+          if (b.ts < _cut) continue; const A = b.turnAgent || b.driftAgent; if (!A) continue;
+          const W = (b.turnAgent ? b.turnAgentWhy : b.driftAgentWhy) || {};
+          for (const k of Object.keys(A)) { const w = W[k] || {}; _rows.push({ ts: b.ts, when: _when(b.ts), sym: sy, ask: b.turnAgent ? 'macd-turn' : 'drift-buy', dir: b.type, price: b.price, gate: b.turnGate || undefined, model: k, action: A[k], conf: w.conf, reason: w.why || null, limit: w.limit, counter: w.counter, citesLesson: w.citesLesson, lessonsShown: w.lessonsShown, realLossShown: w.realLossShown, outcome: b.closed ? b.outcome : 'open', fired: b.turnAiFired ? true : undefined, notFired: b.turnAiSkip || undefined }); }
+        }
+      }
+      _rows.sort((a, b) => b.ts - a.ts);
+      const _sum = {}; for (const r of _rows) { const o = _sum[r.action] = _sum[r.action] || { n: 0, win: 0, loss: 0, open: 0, citesLesson: 0 }; o.n++; if (r.outcome === 'win') o.win++; else if (r.outcome === 'loss') o.loss++; else o.open++; if (r.citesLesson) o.citesLesson++; }
+      return res.json({ days: _days, n: _rows.length, summary: _sum, note: 'outcome = the first target before the stop on the row\'s own ladder; reasons are kept from build 8.25 on (older rows show reason null)', rows: _rows.slice(0, parseInt(req.query.limit, 10) || 200) });
+    }
     if (req.query.lessons) { const Ls = entryAgent.lessons.filter(l => !req.query.sym || l.sym === String(req.query.sym).toUpperCase()); return res.json({ count: entryAgent.lessons.length, reflections: entryAgent.stats.reflections || 0, queued: entryAgent.reflectQ.length, by_symbol: Object.fromEntries(['XAU', 'BTC', 'NAS100'].map(sy => [sy, entryAgentLessonsFor(sy, 'call')])), recent: Ls.slice(-40).reverse().map(l => ({ time: new Date(l.decTs).toISOString().slice(0, 16), sym: l.sym, dir: l.dir, model: l.model, kind: l.kind, where: l.where, action: l.action, gate: l.gate, outcome: l.outcome, mfe: l.mfe, tags: l.tags, lesson: l.text, live: agentLessonLive(l) || undefined, hind: l.hind, det: l.detector })) }); }
     res.json({ enabled: entryAgentEnabled(), mode: agentVetoArmed() ? 'VETO LIVE (consensus skip cancels/flattens live fires); entries still rule-based' : 'shadow', veto: { armed: agentVetoArmed(), right: _vs.right, wrong: _vs.wrong, pending: _vs.pending, pct: _vs.pct, bar: (Math.round((parseFloat(process.env.AGENT_VETO_BAR) || 0.70) * 100)) + '% over ' + (parseInt(process.env.AGENT_VETO_MIN, 10) || 15) + ' (rolling 30d)', force: process.env.AGENT_VETO_LIVE || null }, refusedEntry: { question: process.env.AGENT_BLOCK_QUESTION === 'review' ? 'unblock / uphold (legacy review, AGENT_BLOCK_QUESTION=review)' : 'entry: fill / wait / skip — the same question as a live fire, on the refused candidate\'s own bracket, with no gate shown', bar: 'FILL verdicts ≥70% winners over ≥25 resolved (per model; per gate in the cohort tally AGENT-<MODEL>-REFUSED-FILL-<GATE>)', macdTurn: 'MACD-TURN-AG-<MODEL>-FILL / -BOTH-FILL in the cohort tally, same bar' }, gateReview: { enabled: entryAgentEnabled() && process.env.AGENT_UNBLOCK !== '0', models: gateReviewModels(), gates: GATE_AGENT_RE.source, minSec: parseInt(process.env.AGENT_UNBLOCK_MIN_SEC, 10) || 90, bar: 'UNBLOCK verdicts ≥60% winners over ≥25 resolved per gate, and UPHOLD verdicts at least as right as the gate itself (see /gate-score)' }, models: entryAgentModels(), effort: process.env.ENTRY_AGENT_EFFORT || 'low', bar: 'agent beats the rule by ≥8 pts of W/(W+L) over ≥40 decisions, or ≥60% on its own', since: new Date(since).toISOString(), board, cost, waitsOpen: Object.fromEntries(Object.entries(entryAgent.waits).map(([k, v]) => [k, v.length])), recent: D.slice(-(parseInt(req.query.limit, 10) || 30)).reverse().map(d => ({ time: d.time, sym: d.sym, dir: d.dir, det: d.detector, kind: d.kind || 'entry', gate: d.gate || undefined, model: d.short, action: d.action, limit: d.limit, window: d.windowSec, conf: d.confidence, reason: d.reason, err: d.err || undefined, rule: d.rule, nowOutcome: d.nowOutcome || null, waitResult: d.waitResult || null, fillOutcome: d.fillOutcome || null, ruleOutcome: d.ruleOutcome || null, ms: d.ms, fired: d.turnFire || undefined, lesson: d.lessonId ? true : undefined })) });
   } catch (e) { res.status(500).json({ error: String(e) }); }
@@ -22762,7 +22791,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.24-20261207-opus-lessons-from-real-losses',
+    build: '8.25-20261207-opus-reasons-kept',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
