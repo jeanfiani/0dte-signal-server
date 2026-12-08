@@ -22271,6 +22271,12 @@ app.post('/manual/adopt', (req, res) => {
     s.dailySignalCount++;
     const sig = { type, time: ts(), price: ep.toFixed(2), score: (type === 'call' ? '⬆' : '⬇') + 'MANUAL-MT5', rsi: '', macd: (typeof s._macdL === 'number') ? s._macdL.toFixed(3) : '', roc: (typeof s._roc3 === 'number') ? ((s._roc3 >= 0 ? '+' : '') + s._roc3.toFixed(3) + '%') : '', num: s.dailySignalCount, manual: { note: 'taken by hand in MT5', mode: 'mt5-adopted', ticket, lots, acct, ageSec, regime: (s._dayRegime && s._dayRegime.label) || null, msTrend: s._msTrend || null } };
     s.signals.push(sig); logSignal(sym, sig);
+    // NO OLDER ROW AFTER AN ADOPTION (2026-12-08): the EA sets its "last processed" key to this row from the reply below.
+    // Until the row itself shows in the EA feed (a few seconds), the newest visible row was the PREVIOUS signal — and the
+    // EA read it as new. 12/08 03:36 ET: Jean's hand gold sell was adopted, the 02:55 retrace CALL (41 min old, closed)
+    // was served as the newest row one second later, and the EA closed the hand sell as an "opposite signal". Raising the
+    // feed's high-water mark here makes eaFeedGuard serve the EA no rows until this one (or a newer one) is visible.
+    try { s._eaHiTs = Math.max(s._eaHiTs || 0, +sig.ts || Date.now()); } catch (eHi) {}
     s.trade = buildCfdTrade(type, ep, atr, sym);
     s.trade._manual = true; s.trade._oteVetted = true; delete s.trade.oteLimit; delete s.trade.oteExpiry;
     s.trade._adopted = { ticket, acct, lots, ts: Date.now() };
@@ -22791,7 +22797,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.25-20261207-opus-reasons-kept',
+    build: '8.26-20261208-no-old-row-after-hand-adoption',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
