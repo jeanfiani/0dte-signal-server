@@ -1524,6 +1524,7 @@ function newsFadeLiveFire(sym, s, dir, price, sl, tp1, tp2, tp3, note) {
     if ((s.trade && s.trade.active) || (s._oteHold && !s._oteHold.swing) || s._invHold || s._macdHold) return false;
     if (!bootWarm(sym, s).ok) return false;
     if (typeof cfdMarketOpenET === 'function' && !cfdMarketOpenET(Date.now())) return false;
+    if (sym === 'NAS100' && nasPreOpenAt(Date.now())) { log(sym, '🕘 NEWS-FADE ' + String(dir).toUpperCase() + ' not fired — inside the 15 minutes before the NY open (no new NAS entry 09:15–09:30 ET, 2026-12-08).'); return false; }
     if (liveLaneBenched(sym, /NEWS-FADE/, 'NEWS-FADE')) return false;
     const isL = dir === 'call';
     if (![price, sl, tp1, tp2, tp3].every(v => isFinite(v) && v > 0)) return false;
@@ -2491,6 +2492,8 @@ function nasRthBlocked(sym) {
   try { const m = gET(); return (m < 570 || m >= 960); } catch (e) { return false; }
 }
 function cohortFor(reason) {
+  { const _sw = reason.match(/\bXAU-SR-(?:FULL|CAP12|SHELF|BANK10-(?:RANGE|OTHER)|REENTRY-(?:RANGE|OTHER))\b/); if (_sw) return _sw[0]; } // gold session-rejection twins: $12 stop cap, bank-$10 and re-entry (2026-12-08)
+  if (/\bNAS-PREOPEN-HOLD\b/.test(reason)) return 'NAS-PREOPEN-HOLD'; // NAS entries held in the 15 minutes before the NY open (2026-12-08) — first: the text names the lane it held
   if (/BTC-CALL-BENCH/.test(reason)) return 'BTC-CALL-BENCH'; // BTC calls benched 2026-11-10: would-fire rows on the lane's own bracket — first, the text names the lane
   { const _px = reason.match(/\b(?:XAU|NAS100|BTC)-(?:RETRACE-BUY-DRIFT(?:-AG-[A-Z0-9]+(?:-[A-Z]+)?)?|RETRACE-PSX-SKIP|RETRACE-FAST-SKIP|RETRACE-EDGE-SKIP|RETRACE-ATR-SHRINK|PSX-FRONT|PSX-AT)\b/); if (_px) return _px[0]; } // prior-session magnet beyond a retrace stop: the skipped entry and the two fade-the-level twins (2026-11-17)
   if (/\bMACD-TURN-AI-LIVE\b/.test(reason)) return 'MACD-TURN-AI-LIVE'; // live fills of the MACD turn + Opus fill lane (2026-12-02)
@@ -5075,6 +5078,7 @@ function processPrice(sym, price, hi, lo) {
             // graded WIN on a tick while the live trade lost $4,984 — the cohort was being padded. A virtual target closer
             // than 0.5×ATR is pushed out to 0.5×ATR and the row says so; the live wrapper's no-room guard is separate.
             const _push = (lane, dir, sl, tp, m) => {
+              try { srTwinStamp(sym, s, dir, price, sl); } catch (eTw) {} // $12-cap and bank-and-re-enter twins, shadow only (2026-12-08)
               let _tpF = tp, _note = '';
               try { const _fa = _srAtr > 0 ? _srAtr : _srAdr / 20; const _min = 0.5 * _fa; if (_fa > 0 && Math.abs(tp - price) < _min) { _tpF = +(dir === 'call' ? price + _min : price - _min).toFixed(2); _note = ' [target floored: POC $' + (+tp).toFixed(2) + ' was $' + Math.abs(tp - price).toFixed(2) + ' away → 0.5×ATR $' + _tpF.toFixed(2) + ']'; } } catch (eF) {}
               s.blockedOutcomes = s.blockedOutcomes || []; s.blockedOutcomes.push({ ts: Date.now(), time: ts(), symbol: sym, detector: lane, type: dir, price: price, virtualTp1: _tpF, virtualSl: sl, maxMin: 480, blockReason: m + _note, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null }); log(sym, m + _note);
@@ -19187,6 +19191,8 @@ function buildCfdTrade(type, price, atr, sym) {
       isCfd: true,
       scalp: _scalp || oldTrade.scalp || false,
       _latchRunner: oldTrade._latchRunner || _latchRunner || undefined, // latch-day runner survives a continuation (2026-10-27)
+      _liveSeen: (oldTrade._oteVetted !== false && oldTrade._liveSeen) || undefined, // NAS pre-open hold: a trade the EA already holds stays "seen" across a continuation (2026-12-08)
+      _pendSeen: oldTrade._oteVetted === false ? true : undefined,                   // …and one that was still a pending limit becomes live NOW, not at its signal time
       _oteVetted: true // same-dir continuation: EA is already positioned — never OTE-hold
     };
   }
@@ -19410,6 +19416,173 @@ function checkCfdTracks(sym, price) {
   if (changed) { try { saveSignalHistory(); } catch (e) { /* already logged */ } }
 }
 
+// ===== GOLD SESSION REJECTIONS — TWO IDEAS COUNTED IN SHADOW (2026-12-08) ===== Jean, on the 09:45 SESSREJ sell (3779.30,
+// stop $32.65 away, low 3769.0 = +$10.30, back to 3782): "$32 SL is way too much, all trades should be capped to max $12"
+// and "if it closes the trade with the profit, waits for the price to go back up and takes another trade you are winning
+// double … maybe only for range — let's start by shadowing it." An 8-day replay of 21 setups said: stop cut to $12 →
+// +$37/oz vs +$72 with the full stop (two winners and today's trade are stopped first); bank $10 and re-enter → equal to
+// the current rule in this week's range, three times the loss in last week's trend. Too few to decide, so both are counted
+// on every wide-stop (> $12) gold session-rejection setup, one set per direction per 3 hours:
+//   XAU-SR-FULL            the setup as the lane trades it: $12 first target, the lane's own stop
+//   XAU-SR-CAP12           same entry and target, stop cut to $12
+//   XAU-SR-BANK10-RANGE / -OTHER      everything out at +$10 (full stop), tagged by the market label at the setup
+//   XAU-SR-REENTRY-RANGE / -OTHER     after a banked +$10: when price comes back to the entry within 8 h, the same trade
+//                                     again (+$10 target, the original stop level), tagged by the label at that moment
+// Pre-registered: the $12 cap is adopted on this lane if CAP12 nets at least as much per ounce as FULL over ≥25 setups;
+// bank-and-re-enter is switched on for RANGE days if, over ≥25 range setups, the re-entry wins ≥75% (two wins pay for one
+// stop, so break-even is ~67%) and bank + re-entry nets more per ounce than FULL. Nothing here changes a live trade.
+// /state/XAU → srTwins. SR_TWINS=0 stops the stamping.
+// THE SHELF TARGET (2026-12-08, Jean on the same trade: "TP1 should have been 3769 clearly and not 3766"). The lane's first
+// target is a flat $12 (his 11/02 clamp, "10/12 max"). On 12/08 that put it at 3766.70 — $1.50 UNDER a shelf where six
+// 5-minute lows had held that morning (3768.1–3769.4); price reached 3769.0, 3769.3, 3767.8 and turned each time. The twin
+// XAU-SR-SHELF puts the target just in front of the busiest shelf in the trade's path: over the last 3 hours of M5 bars,
+// the $1.50 band holding the most lows (highs for a buy), at least 4, lying between $5 from the entry and the $12 target;
+// target = the band's nearest touch ± $0.30. No such shelf → no row (the $12 target stands). Pre-registered: adopted on
+// this lane if, over ≥25 setups that had a shelf, SHELF nets more per ounce than FULL on those same setups.
+function srShelfTarget(s, dir, price) {
+  try {
+    const M = Array.isArray(s._m5) ? s._m5.slice(-36) : []; if (M.length < 12 || !(price > 0)) return null;
+    const isP = dir === 'put', band = 1.5, near = 5, far = 12;
+    const xs = M.map(b => isP ? +b.l : +b.h).filter(v => isFinite(v) && (isP ? (v >= price - far && v <= price - near) : (v <= price + far && v >= price + near)));
+    let best = null;
+    for (const L of xs) {
+      const inB = xs.filter(w => isP ? (w >= L && w <= L + band) : (w <= L && w >= L - band));
+      const edge = isP ? Math.max.apply(null, inB) : Math.min.apply(null, inB); // the touch nearest the entry
+      if (!best || inB.length > best.n || (inB.length === best.n && (isP ? edge > best.edge : edge < best.edge))) best = { n: inB.length, edge, L };
+    }
+    if (!best || best.n < 4) return null;
+    const tp = +(isP ? best.edge + 0.3 : best.edge - 0.3).toFixed(2), d = Math.abs(price - tp);
+    if (d < 4 || d >= 12) return null;
+    return { tp, touches: best.n, from: +(isP ? best.L : best.L - band).toFixed(2), to: +(isP ? best.L + band : best.L).toFixed(2) };
+  } catch (e) { return null; }
+}
+function srTwinStamp(sym, s, dir, price, sl) {
+  try {
+    if (sym !== 'XAU' || process.env.SR_TWINS === '0' || !(price > 0) || !(sl > 0) || (dir !== 'call' && dir !== 'put')) return;
+    const slD = Math.abs(sl - price); if (!(slD > 12) || slD > 60) return;
+    if (dir === 'call' ? sl >= price : sl <= price) return;
+    const now = Date.now(); s._srTwinTs = s._srTwinTs || {};
+    if (now - (s._srTwinTs[dir] || 0) < 3 * 3600000) return; s._srTwinTs[dir] = now;
+    const isC = dir === 'call', tag = (s._dayRegime && s._dayRegime.label === 'RANGE') ? 'RANGE' : 'OTHER';
+    const mk = (det, tpD, slDist, extra) => Object.assign({ ts: now, time: ts(), symbol: sym, detector: det, type: dir, price: +(+price).toFixed(2), virtualTp1: +(isC ? price + tpD : price - tpD).toFixed(2), virtualSl: +(isC ? price - slDist : price + slDist).toFixed(2), maxMin: 480, firstLegOnly: true, srTwin: true, srFullSl: +slD.toFixed(2), blockReason: '🧪 gold session-rejection twin ' + dir.toUpperCase() + ' @ $' + (+price).toFixed(2) + ' — target $' + tpD.toFixed(2) + ', stop $' + slDist.toFixed(2) + ' (the lane\'s own stop is $' + slD.toFixed(2) + '; market ' + tag + '). Shadow count only (2026-12-08). ' + det, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null }, extra || {});
+    s.blockedOutcomes = s.blockedOutcomes || [];
+    s.blockedOutcomes.push(mk('XAU-SR-FULL', 12, slD));
+    s.blockedOutcomes.push(mk('XAU-SR-CAP12', 12, 12));
+    const bank = mk('XAU-SR-BANK10-' + tag, 10, slD, { reArm: { ep: +(+price).toFixed(2), sl: +(+sl).toFixed(2) } });
+    s.blockedOutcomes.push(bank); if (Array.isArray(s._srBank)) s._srBank.push(bank);
+    const _sh = srShelfTarget(s, dir, price);
+    if (_sh) s.blockedOutcomes.push(mk('XAU-SR-SHELF', Math.abs(price - _sh.tp), slD, { shelf: _sh }));
+    log(sym, '🧪 XAU session-rejection twins stamped for the ' + dir.toUpperCase() + ' @ $' + (+price).toFixed(2) + ' (stop $' + slD.toFixed(2) + ', market ' + tag + '): full stop vs $12 cap on a $12 target, and bank-$10 with a re-entry if price comes back' + (_sh ? ', and a first target at $' + _sh.tp.toFixed(2) + ' in front of the shelf $' + _sh.from.toFixed(2) + '–$' + _sh.to.toFixed(2) + ' (' + _sh.touches + ' touches)' : '; no shelf in the path') + '. Shadow only.');
+  } catch (e) {}
+}
+function srTwinTick(sym, s, price) {
+  try {
+    if (sym !== 'XAU' || process.env.SR_TWINS === '0' || !(price > 0)) return;
+    const now = Date.now();
+    if (!Array.isArray(s._srBank)) s._srBank = (s.blockedOutcomes || []).filter(b => b && b.reArm && !b.reArm.done && now - b.ts < 24 * 3600000); // rebuilt after a restart
+    for (let i = s._srBank.length - 1; i >= 0; i--) {
+      const b = s._srBank[i], r = b.reArm;
+      if (!b.closed) { if (now - b.ts > 12 * 3600000) { r.done = 'unresolved'; s._srBank.splice(i, 1); } continue; }
+      if (b.outcome !== 'win') { r.done = 'first-leg-' + b.outcome; s._srBank.splice(i, 1); continue; }
+      if (!r.wonTs) { r.wonTs = b.closedTs || now; continue; }                 // re-entry is looked for from the next tick on
+      if (now - r.wonTs > 8 * 3600000) { r.done = 'no-return'; s._srBank.splice(i, 1); continue; } // price never came back: the move ran on without us
+      const isP = b.type === 'put';
+      if (isP ? price < r.ep : price > r.ep) continue;                         // not back at the entry yet
+      const slD = Math.abs(r.sl - price);
+      if ((isP ? r.sl <= price : r.sl >= price) || slD < 3) { r.done = 'back-through-the-stop'; s._srBank.splice(i, 1); continue; }
+      const tag = (s._dayRegime && s._dayRegime.label === 'RANGE') ? 'RANGE' : 'OTHER', det = 'XAU-SR-REENTRY-' + tag;
+      s.blockedOutcomes.push({ ts: now, time: ts(), symbol: sym, detector: det, type: b.type, price: +price.toFixed(2), virtualTp1: +(isP ? price - 10 : price + 10).toFixed(2), virtualSl: +(+r.sl).toFixed(2), maxMin: 480, firstLegOnly: true, srTwin: true, srFirstTs: b.ts, blockReason: '🧪 gold session-rejection RE-ENTRY ' + b.type.toUpperCase() + ' @ $' + price.toFixed(2) + ' — price is back at the entry ' + Math.round((now - r.wonTs) / 60000) + ' min after the first trade banked +$10; same stop level $' + (+r.sl).toFixed(2) + ' ($' + slD.toFixed(2) + ' away), target +$10 (market ' + tag + '). Shadow count only (2026-12-08). ' + det, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null });
+      r.done = 'reentered'; r.reTs = now; s._srBank.splice(i, 1);
+      log(sym, '🧪 XAU session-rejection twin: price back at $' + (+r.ep).toFixed(2) + ' after a banked +$10 — re-entry ' + b.type.toUpperCase() + ' counted in shadow (' + det + ').');
+    }
+  } catch (e) {}
+}
+function srTwinState() {
+  try {
+    const R = ((S.XAU && S.XAU.blockedOutcomes) || []).filter(b => b && b.srTwin);
+    const agg = (re) => { const o = { n: 0, win: 0, loss: 0, open: 0, perOz: 0 }; for (const b of R) { if (!re.test(b.detector)) continue; o.n++; if (!b.closed) { o.open++; continue; } if (b.outcome === 'win') { o.win++; o.perOz += Math.abs(b.virtualTp1 - b.price); } else if (b.outcome === 'loss') { o.loss++; o.perOz -= Math.abs(b.virtualSl - b.price); } } o.perOz = +o.perOz.toFixed(2); return o; };
+    const bank = R.filter(b => b.reArm);
+    const shTs = new Set(R.filter(b => b.detector === 'XAU-SR-SHELF').map(b => b.ts + '|' + b.type));
+    const fullSh = { n: 0, win: 0, loss: 0, open: 0, perOz: 0 }; for (const b of R) { if (b.detector !== 'XAU-SR-FULL' || !shTs.has(b.ts + '|' + b.type)) continue; fullSh.n++; if (!b.closed) { fullSh.open++; continue; } if (b.outcome === 'win') { fullSh.win++; fullSh.perOz += Math.abs(b.virtualTp1 - b.price); } else if (b.outcome === 'loss') { fullSh.loss++; fullSh.perOz -= Math.abs(b.virtualSl - b.price); } } fullSh.perOz = +fullSh.perOz.toFixed(2);
+    return { on: process.env.SR_TWINS !== '0', full: agg(/^XAU-SR-FULL$/), cap12: agg(/^XAU-SR-CAP12$/), shelf: agg(/^XAU-SR-SHELF$/), fullOnShelfSetups: fullSh, bank10: { range: agg(/^XAU-SR-BANK10-RANGE$/), other: agg(/^XAU-SR-BANK10-OTHER$/) }, reentry: { range: agg(/^XAU-SR-REENTRY-RANGE$/), other: agg(/^XAU-SR-REENTRY-OTHER$/) }, afterBank: { cameBack: bank.filter(b => b.reArm.done === 'reentered').length, neverCameBack: bank.filter(b => b.reArm.done === 'no-return').length, waiting: bank.filter(b => !b.reArm.done && b.closed && b.outcome === 'win').length }, note: 'perOz = sum over resolved rows of +target on a win, −stop on a loss; bars: CAP12 ≥ FULL per oz over ≥25 setups; SHELF > fullOnShelfSetups per oz over ≥25 setups with a shelf; re-entry ≥75% and bank+re-entry > FULL per oz over ≥25 RANGE setups. Shadow only.' };
+  } catch (e) { return null; }
+}
+// The fired row of the trade that is live right now, in the EA feed list (s.signals). A cancelled trade's row must carry
+// pendingEntry = true, or the feed serves it once its 12-second youth hide runs out and the EA enters a trade the server
+// no longer has (2026-12-08).
+function sigRowOfTrade(sym, s, t) {
+  try {
+    const now = Date.now(), L = Array.isArray(s.signals) ? s.signals : [];
+    for (let i = L.length - 1; i >= 0 && i >= L.length - 40; i--) {
+      const g = L[i]; if (!g || g.type !== t.type || g.manual) continue;
+      if (g.conv && (g.conv.enrichBlocked === true || g.conv.label === 'BLOCKED')) continue;
+      if (g.ts && now - g.ts > 1800000) return null;
+      return g;
+    }
+  } catch (e) {}
+  return null;
+}
+// ===== NAS: NO NEW ENTRY IN THE 15 MINUTES BEFORE THE NY OPEN (2026-12-08) ===== Jean, after the 11/30 put taken five
+// minutes before the bell and the 12/08 sell stopped by the opening spike: "I think we should hold 15 minutes before …
+// I don't mind taking a put on the spike but on opening it's difficult to anticipate what's gonna happen." Not held after
+// 09:30 — by his choice. A NAS trade that becomes live between 09:15:00 and 09:29:59 ET on a weekday (fired at market, or
+// a pending pullback limit that fills there) is cancelled before the EA can see it and counted in shadow on its own
+// ladder, first target vs stop (cohort NAS-PREOPEN-HOLD; /state/NAS100 → preOpenHold). Hand trades and Launch-button
+// trades are never touched; a trade already open at 09:15 is managed as usual; a limit still waiting at 09:30 may fill
+// after the bell. No automatic lift — this is a decision, the count is there to review it.
+// HOW IT STAYS RACE-FREE: 40 of the 45 places that create a trade run inside processPrice (one synchronous call per
+// tick). nasPreOpenSweep runs in that same call, right after it — so the row is marked hidden and the trade removed
+// before any /prices request can be answered. The two lanes that fire outside a tick (MACD-TURN-AI from the agent's
+// reply, NEWS-FADE from the news timer) check the window themselves and do not fire.
+// NAS_PREOPEN_HOLD=0 turns it off; NAS_PREOPEN_MIN changes the 15.
+function nasPreOpenAt(tsMs) {
+  try {
+    if (process.env.NAS_PREOPEN_HOLD === '0') return false;
+    const mins = Math.max(1, Math.min(60, parseInt(process.env.NAS_PREOPEN_MIN, 10) || 15));
+    const d = new Date(tsMs);
+    const wd = d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'America/New_York' });
+    if (wd === 'Sat' || wd === 'Sun') return false;
+    const hms = d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'America/New_York' });
+    const sec = ((+hms.slice(0, 2)) % 24) * 3600 + (+hms.slice(3, 5)) * 60 + (+hms.slice(6, 8));
+    const open = 9 * 3600 + 30 * 60;
+    return sec >= open - mins * 60 && sec < open;
+  } catch (e) { return false; }
+}
+function nasPreOpenSweep(sym) {
+  try {
+    if (sym !== 'NAS100') return false;
+    const s = S[sym], t = s && s.trade;
+    if (!t || !t.active || t._manual || t._adopted) return false;
+    if (t._oteVetted === false) { t._pendSeen = true; return false; } // a pullback limit still waiting — judged at the tick it fills
+    if (t._liveSeen) return false;
+    t._liveSeen = true;
+    const now = Date.now(), liveTs = t._pendSeen ? now : ((+t.ts > 0) ? +t.ts : now);
+    if (now - liveTs > 5000 || !nasPreOpenAt(liveTs)) return false; // only a trade that became live THIS tick — never one the EA may already hold
+    const ep = +t.ep, sl = +t.slPrice, tp1 = +t.tp1Price;
+    const h = (s.lastHistEntry && s.lastHistEntry.symbol === sym && s.lastHistEntry.type === t.type && !s.lastHistEntry.manual) ? s.lastHistEntry : null;
+    const g = sigRowOfTrade(sym, s, t);
+    const lane = String((h && h.score) || (g && g.score) || '?').replace(/[⬆⬇]/g, '');
+    const msg = '🕘 NAS100 ' + t.type.toUpperCase() + ' ' + lane + ' @ $' + ep.toFixed(2) + ' HELD — ' + etClock(now) + ' ET is inside the 15 minutes before the NY open; no new NAS entry from 09:15 to 09:30 (Jean, 2026-12-08). Counted in shadow on its own ladder: SL $' + sl.toFixed(2) + ' / TP1 $' + tp1.toFixed(2) + '. Entries from 09:30 on are not affected. NAS-PREOPEN-HOLD';
+    log(sym, msg);
+    try { sendPush('🕘 NAS100 ' + t.type.toUpperCase() + ' held — 15 min before the NY open', lane + ' @ $' + ep.toFixed(2) + ' not taken (09:15–09:30 ET rule); counted in shadow', 'signal'); } catch (eP) {}
+    if (g) { g.pendingEntry = true; g.oteHold = 'ny-preopen-held'; }                                   // never shown to the EA
+    if (h) { h.outcomes = h.outcomes || {}; h.outcomes.preOpenHeld = true; h.oteHold = 'ny-preopen-held'; h.pendingEntry = false; }
+    if (ep > 0 && sl > 0 && tp1 > 0) {
+      s.blockedOutcomes = s.blockedOutcomes || [];
+      s.blockedOutcomes.push({ ts: now, time: ts(), symbol: sym, detector: 'NAS-PREOPEN-HOLD', type: t.type, price: +ep.toFixed(2), virtualTp1: +tp1.toFixed(2), virtualSl: +sl.toFixed(2), maxMin: 240, firstLegOnly: true, heldLane: lane, blockReason: msg, feat: (function () { try { return blockFeat(sym, s, t.type, ep); } catch (e) { return null; } })(), snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null });
+    }
+    if (s.closeRequest && s.closeRequest.active) s.closeRequest = null;
+    s.trade = { active: false };
+    return true;
+  } catch (e) { try { log(sym, '⚠️ NAS pre-open hold error: ' + String(e).slice(0, 120)); } catch (e2) {} return false; }
+}
+function nasPreOpenState() {
+  try {
+    const mins = Math.max(1, Math.min(60, parseInt(process.env.NAS_PREOPEN_MIN, 10) || 15));
+    const c = (cohortTally.NAS100 && cohortTally.NAS100['NAS-PREOPEN-HOLD']) || { win: 0, loss: 0 };
+    return { on: process.env.NAS_PREOPEN_HOLD !== '0', window: 'the ' + mins + ' minutes before 09:30 ET, weekdays', activeNow: nasPreOpenAt(Date.now()), held: (c.win || 0) + 'W/' + (c.loss || 0) + 'L', note: 'held = entries not taken in the window, graded on their own ladder (first target vs stop); no automatic lift' };
+  } catch (e) { return null; }
+}
 function checkExit(sym, price) {
   const s = S[sym], t = s.trade;
   if (!t || !t.active || !t.ep || price <= 0) return; // null-guard 2026-09-07
@@ -19455,6 +19628,7 @@ function checkExit(sym, price) {
           log(sym, _rrM);
           try { sendPush('📐 ' + sym + ' ' + t.type.toUpperCase() + ' cancelled — risk ' + (_rrRisk / _rrTp).toFixed(1) + '× the target', 'SL $' + _rrRisk.toFixed(2) + ' vs TP1 $' + _rrTp.toFixed(2) + ' — a trade is not born with more risk than reward (RR-FLOOR)', 'signal'); } catch (eP) {}
           try { const _h = s.lastHistEntry; if (_h && _h.symbol === sym) { _h.outcomes = _h.outcomes || {}; _h.outcomes.rrCancelled = +(_rrRisk / _rrTp).toFixed(2); _h.pendingEntry = true; _h.oteHold = 'rr-floor-cancelled'; } } catch (eH) {}
+          try { const _g = sigRowOfTrade(sym, s, t); if (_g) { _g.pendingEntry = true; _g.oteHold = 'rr-floor-cancelled'; } } catch (eG) {} // the feed row too — or the EA is served it 12 s later with no trade behind it (2026-12-08)
           s.blockedOutcomes = s.blockedOutcomes || [];
           s.blockedOutcomes.push({ ts: now, time: ts(), symbol: sym, detector: 'RR-FLOOR', type: t.type, price: +(+t.ep).toFixed(2), virtualTp1: +(+t.tp1Price).toFixed(2), virtualSl: +(+t.slPrice).toFixed(2), maxMin: 240, blockReason: _rrM, snaps: { p5m: null, p15m: null, p30m: null, p60m: null }, tp1Hit: false, tp1HitTs: null, slHit: false, slHitTs: null, closed: false, closedTs: null, outcome: null });
           if (s.closeRequest && s.closeRequest.active) s.closeRequest = null;
@@ -20544,7 +20718,7 @@ function processTicks(symbols) {
       s._tickRateSess = s._tickRateSess == null ? _tkRate : 0.98 * s._tickRateSess + 0.02 * _tkRate;
     } catch (eTK) {}
     s.tickBuf = [];
-    processPrice(sym, price, hi, lo);
+    try { processPrice(sym, price, hi, lo); } finally { nasPreOpenSweep(sym); srTwinTick(sym, s, price); } // same synchronous call as the tick: a held NAS entry is gone before any /prices request can see it (2026-12-08)
 
     // 5-minute candle aggregation for proper ATR (MT5 instruments send 1 tick/sec — tick-level hi≈lo gives ATR≈0)
     if (sym === 'XAU' || sym === 'BTC' || sym === 'NAS100') {
@@ -21559,6 +21733,7 @@ function macdTurnAiLiveFire(sym, s, row, dir) {
     if (!bootWarm(sym, s).ok) return skip('server still warming up');
     if (s.newsBlackout && s.newsBlackout.active) return skip('news blackout');
     if (typeof cfdMarketOpenET === 'function' && !cfdMarketOpenET(now)) return skip('market closed');
+    if (sym === 'NAS100' && nasPreOpenAt(now)) return skip('inside the 15 minutes before the NY open — no new NAS entry 09:15–09:30 ET (2026-12-08)');
     if (liveLaneBenched(sym, /MACD-TURN-AI/, 'MACD-TURN-AG-OPUS-FILL')) return skip('lane benched — last six fills net negative');
     const isL = dir === 'call';
     const tpD = Math.abs((+row.virtualTp1) - (+row.price)), slD = Math.abs((+row.price) - (+row.virtualSl)); // the ladder the test measured
@@ -22797,7 +22972,7 @@ app.get('/state/:sym', (req, res) => {
     rsiAtSessionLow: s.rsiAtSessionLow,
     rollingHigh: s.rollingHigh || 0,
     rollingLow: s.rollingLow === Infinity ? null : s.rollingLow,
-    build: '8.26-20261208-no-old-row-after-hand-adoption',
+    build: '8.28-20261208-sessrej-twins-cap12-bank10-shelf',
     clearedTrade: clearedTradeInfo(sym, s), // a manually cleared trade that can still be put back / closed in MT5 (2026-11-24) // bump on each deploy — lets /state verify what's live
     laneBenchStored: Object.fromEntries(Object.entries(laneBenchState).filter(([k]) => k.indexOf(sym + '|') === 0)), // stored lane benches for this symbol (2026-11-10): {since, why, hand, base, rearmed}
     btcCallBench: sym === 'BTC' ? { benched: btcCallsBenched(), n: global._btcCallBench.n, pct: global._btcCallBench.pct, bar: 're-arm at 60% over 25 on BTC-CALL-BENCH; BTC_CALLS_LIVE=1 lifts it' } : undefined, // BTC calls benched (2026-11-10)
@@ -22808,6 +22983,8 @@ app.get('/state/:sym', (req, res) => {
     entryAgent: { keyPresent: !!process.env.ANTHROPIC_API_KEY, keyLen: (process.env.ANTHROPIC_API_KEY || '').length, keyPrefix: (process.env.ANTHROPIC_API_KEY || '').slice(0, 7) || null, models: entryAgentModels(), effort: process.env.ENTRY_AGENT_EFFORT || 'low', enabled: entryAgentEnabled(), mode: 'shadow', decisions: entryAgent.decisions.length, calls: entryAgent.stats.calls, errors: entryAgent.stats.errors, lastErr: entryAgent.stats.lastErr, last: entryAgent.decisions.length ? (function (d) { return { time: d.time, sym: d.sym, model: d.short, action: d.action || ('ERR ' + d.err), reason: d.reason }; })(entryAgent.decisions[entryAgent.decisions.length - 1]) : null }, // readiness readout for the entry agent (2026-10-09) — presence only, never the key
     btcMode: BTC_TRADING_ENABLED ? 'FULL' : ((process.env.BTC_RANGE5_LIVE !== '0' ? 'RANGE5-RT LIVE' : '') + (process.env.BTC_BIGLEG_LIVE === '1' /* RETIRED FROM LIVE 2026-10-28 (Jean: "always taking the call after the big leg happened"): live 1W/5L −$1,942 + the 10/28 05:16 call; shadow 0W/2S/4L (14d). The sampler keeps measuring; BTC_BIGLEG_LIVE=1 re-arms by hand */ ? ' + BIGLEG LIVE (weekday, non-RANGE)' : '') + (process.env.BTC_SESSREJ_LIVE !== '0' ? ' + SESS-REJ LIVE (RANGE, weekday)' : '') + (process.env.BTC_VREC_ENABLED === '1' ? ' + V-REC' : '') + ' (all other detectors dormant; V-REC retired 2026-09-24 → SESS-REJ-CRASH shadow)').replace(/^ \+ /, ''),
     cohortTally: cohortTally[sym] || {},
+    srTwins: sym === 'XAU' ? srTwinState() : undefined, // gold session rejections: $12 stop cap and bank-$10-and-re-enter, counted in shadow (2026-12-08)
+    preOpenHold: sym === 'NAS100' ? nasPreOpenState() : undefined, // NAS: no new entry 09:15–09:30 ET, and what the held entries did (2026-12-08)
     momRange: sym === 'XAU' ? momRangeState() : undefined, // gold momentum-in-range: live record and whether the hold is on (2026-11-26)
     pnlLedger: (function(){ try { const out = {}; let wk = 0; const _since = (fundedEpoch && fundedEpoch.since) || ''; const _base = (fundedEpoch && fundedEpoch.base) || {}; const days = Object.keys(pnlLedger).sort().slice(-7); for (const d of days) { if (pnlLedger[d][sym]) { out[d] = pnlLedger[d][sym]; if (d >= _since) wk += pnlLedger[d][sym].pnl - ((_base[d] && typeof _base[d][sym] === 'number') ? _base[d][sym] : 0); } } out.weekTotal = +wk.toFixed(2); out.account = (fundedEpoch && fundedEpoch.label) || null; return out; } catch (e) { return {}; } })(), // weekTotal counts the current funded-account epoch only (2026-10-01) // realized P&L, account terms (2026-08-17) // persistent per-cohort W/L/S — survives buffer churn + deploys (2026-07-31)
     fundedGuard: (function () { try { const g = Object.assign({}, global._fundedGuard || {}); g.accounts = acctIds().map(acctTotals); return g; } catch (e) { return global._fundedGuard || null; } })(), // Neura guard readout (2026-09-20) + per-account day/total/limits/stand-down (2026-10-01)
